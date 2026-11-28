@@ -285,7 +285,7 @@ class RuProxy:
 
 
 class RuProxyPool:
-    """Загружает, проверяет страну RU и выдаёт рабочие прокси из России с ротацией при сбое."""
+    """Загружает, фильтрует по RU, проверяет страну RU и выдаёт рабочие прокси из России с ротацией при сбое."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -320,6 +320,59 @@ class RuProxyPool:
             return None
         return RuProxy(host=host, port=port, scheme=scheme)
 
+    def _extract_ru_from_json_payload(self, payload: Any) -> List[RuProxy]:
+        """Извлекает из JSON-списков только прокси с явной меткой страны RU."""
+        items = payload.get("data", []) if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
+            return []
+        extracted: List[RuProxy] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            country_val = ""
+            country_obj = entry.get("country")
+            if isinstance(country_obj, dict):
+                country_val = str(
+                    country_obj.get("iso_code")
+                    or country_obj.get("code")
+                    or country_obj.get("iso2")
+                    or ""
+                )
+            elif country_obj is not None:
+                country_val = str(country_obj)
+
+            if not country_val:
+                country_val = str(
+                    entry.get("countryCode")
+                    or entry.get("country_code")
+                    or entry.get("iso")
+                    or ""
+                )
+
+            if country_val.strip().upper() != "RU":
+                continue
+
+            ip = str(entry.get("ip") or entry.get("host") or "").strip()
+            port = str(entry.get("port") or "").strip()
+            if not ip or not port:
+                continue
+
+            scheme = "http"
+            proto_raw = entry.get("protocol") or entry.get("protocols") or entry.get("type") or ""
+            if isinstance(proto_raw, list):
+                proto_str = " ".join(str(x).lower() for x in proto_raw)
+            else:
+                proto_str = str(proto_raw).lower()
+            if "socks5" in proto_str:
+                scheme = "socks5"
+            elif "socks4" in proto_str:
+                scheme = "socks4"
+
+            parsed = self._parse_proxy_line(f"{ip}:{port}", default_scheme=scheme)
+            if parsed:
+                extracted.append(parsed)
+        return extracted
+
     def _fetch_from_sources(self) -> List[RuProxy]:
         found: List[RuProxy] = []
         seen: set[str] = set()
@@ -337,7 +390,37 @@ class RuProxyPool:
             except Exception as e:
                 print(f"[!] Ошибка чтения {RU_PROXIES_FILE.name}: {e}")
 
-        # 2. ProxyScrape API (HTTP и SOCKS5, страна RU)
+        # 2. Обновляемые списки с GitHub / CDN с фильтрацией по стране RU
+        github_ru_txt_urls = [
+            ("https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/RU/data.txt", "http"),
+            ("https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/RU/data.txt", "http"),
+            ("https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/countries/ru.txt", "http"),
+            ("https://cdn.jsdelivr.net/gh/maximilianfeix/free-proxy-list@main/countries/ru.txt", "http"),
+        ]
+        for url, default_scheme in github_ru_txt_urls:
+            try:
+                resp = requests.get(url, timeout=12, headers={"User-Agent": UA})
+                if resp.status_code == 200 and resp.text.strip():
+                    for line in resp.text.splitlines():
+                        add_proxy(self._parse_proxy_line(line, default_scheme=default_scheme))
+            except Exception:
+                continue
+
+        github_ru_json_urls = [
+            "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/RU/data.json",
+            "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/RU/data.json",
+            "https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/proxies.json",
+        ]
+        for url in github_ru_json_urls:
+            try:
+                resp = requests.get(url, timeout=12, headers={"User-Agent": UA})
+                if resp.status_code == 200 and resp.text.strip():
+                    for p in self._extract_ru_from_json_payload(resp.json()):
+                        add_proxy(p)
+            except Exception:
+                continue
+
+        # 3. ProxyScrape API (HTTP и SOCKS5, страна RU)
         proxyscrape_urls = [
             ("https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&country=RU&protocol=http&proxy_format=ipport&format=text&timeout=5000", "http"),
             ("https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&country=RU&protocol=socks5&proxy_format=ipport&format=text&timeout=5000", "socks5"),
@@ -353,7 +436,7 @@ class RuProxyPool:
             except Exception:
                 continue
 
-        # 3. Geonode API (страна RU)
+        # 4. Geonode API (страна RU)
         geonode_urls = [
             "https://proxylist.geonode.com/api/proxy-list?country=RU&limit=100&page=1&sort_by=lastChecked&sort_type=desc",
         ]
@@ -361,14 +444,8 @@ class RuProxyPool:
             try:
                 resp = requests.get(url, timeout=12, headers={"User-Agent": UA})
                 if resp.status_code == 200:
-                    payload = resp.json()
-                    for item in payload.get("data", []):
-                        ip = str(item.get("ip", "")).strip()
-                        port = str(item.get("port", "")).strip()
-                        protocols = [str(pr).lower() for pr in (item.get("protocols") or [])]
-                        scheme = "socks5" if "socks5" in protocols else "http"
-                        if ip and port:
-                            add_proxy(self._parse_proxy_line(f"{ip}:{port}", default_scheme=scheme))
+                    for p in self._extract_ru_from_json_payload(resp.json()):
+                        add_proxy(p)
             except Exception:
                 continue
 
@@ -398,7 +475,6 @@ class RuProxyPool:
         except Exception:
             pass
 
-        # Резервная проверка через ipinfo.io
         try:
             resp = requests.get(
                 "https://ipinfo.io/json",
@@ -1626,11 +1702,9 @@ def build_xray_config(
         rules.append(
             {
                 "type": "field",
-                "outboundTag": "proxy",
-                "balancerTag": None,
-                "enabled": True,
                 "domain": ["regexp:.*"],
                 "outboundTag": "ru-proxy",
+                "enabled": True,
             }
         )
 
