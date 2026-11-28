@@ -422,7 +422,6 @@ class RuProxyPool:
                 fetched = self._fetch_from_sources()
                 self._candidates = [p for p in fetched if p.key not in self._bad_keys]
                 if not self._candidates and fetched:
-                    # Если все отсеялись, сбрасываем bad_keys для свежего списка
                     self._bad_keys.clear()
                     self._candidates = fetched
             candidates_snapshot = list(self._candidates)
@@ -455,10 +454,7 @@ class RuProxyPool:
         """Возвращает следующий рабочий RU-прокси; при необходимости обновляет пул."""
         excluded = exclude_keys or set()
         with self._lock:
-            if not self._initialized:
-                need_init = True
-            else:
-                need_init = False
+            need_init = not self._initialized
 
         if need_init:
             count = self.refresh_pool(force_refetch=True)
@@ -471,7 +467,6 @@ class RuProxyPool:
                 self._cursor += 1
                 return available[idx]
 
-        # Если живых в кэше не осталось — пробуем добрать/обновить
         self.refresh_pool(force_refetch=True)
         with self._lock:
             available = [p for p in self._verified if p.key not in excluded and p.key not in self._bad_keys]
@@ -479,7 +474,6 @@ class RuProxyPool:
                 idx = self._cursor % len(available)
                 self._cursor += 1
                 return available[idx]
-            # Крайний случай: если ни один не прошёл строгую проверку, но кандидаты есть
             fallback = [p for p in self._candidates if p.key not in excluded]
             if fallback:
                 idx = self._cursor % len(fallback)
@@ -1180,6 +1174,35 @@ def parse_config_params(config: str) -> ConfigParams:
     raise ValueError(f"Неподдерживаемый протокол: {protocol}")
 
 
+def _build_ru_proxy_outbound(ru_proxy: RuProxy) -> dict:
+    """Формирует outbound для маршрутизации трафика через внешний RU-прокси в Xray."""
+    if ru_proxy.scheme == "socks5":
+        return {
+            "tag": "ru-proxy",
+            "protocol": "socks",
+            "settings": {
+                "servers": [
+                    {
+                        "address": ru_proxy.host,
+                        "port": ru_proxy.port,
+                    }
+                ]
+            },
+        }
+    return {
+        "tag": "ru-proxy",
+        "protocol": "http",
+        "settings": {
+            "servers": [
+                {
+                    "address": ru_proxy.host,
+                    "port": ru_proxy.port,
+                }
+            ]
+        },
+    }
+
+
 def build_xray_config(
     params: ConfigParams, local_port: int, ru_proxy: Optional[RuProxy] = None
 ) -> str:
@@ -1315,7 +1338,7 @@ def build_xray_config(
     elif params.security == TLS:
         stream["tlsSettings"] = tls_settings
 
-    if FRAGMENT:
+    if FRAGMENT and ru_proxy is None:
         stream["sockopt"] = {
             "dialerProxy": "fragment",
             "tcpKeepAliveIdle": 100,
@@ -1405,7 +1428,7 @@ def build_xray_config(
                 "tcpKeepAliveIdle": 100,
                 "mark": 255,
             }
-            if FRAGMENT
+            if (FRAGMENT and ru_proxy is None)
             else None
         )
         outbound = {
@@ -1496,40 +1519,30 @@ def build_xray_config(
             f"Неподдерживаемый протокол для Xray: {params.protocol}"
         )
 
-    if ru_proxy is not None:
-        outbound["proxySettings"] = {
-            "address": ru_proxy.host,
-            "port": ru_proxy.port,
-            "transportLayerProxy": False,
-        }
-
     outbounds = [outbound]
-    if FRAGMENT:
-        frag_outbound = {
-            "tag": "fragment",
-            "protocol": "freedom",
-            "settings": {
-                "fragment": {
-                    "packets": PACKETS,
-                    "length": LENGTH,
-                    "interval": INTERVAL,
+    if ru_proxy is not None:
+        outbounds.append(_build_ru_proxy_outbound(ru_proxy))
+    if FRAGMENT and ru_proxy is None:
+        outbounds.append(
+            {
+                "tag": "fragment",
+                "protocol": "freedom",
+                "settings": {
+                    "fragment": {
+                        "packets": PACKETS,
+                        "length": LENGTH,
+                        "interval": INTERVAL,
+                    },
                 },
-            },
-            "streamSettings": {
-                "sockopt": {
-                    "TcpNoDelay": True,
-                    "tcpKeepAliveIdle": 100,
-                    "mark": 255,
+                "streamSettings": {
+                    "sockopt": {
+                        "TcpNoDelay": True,
+                        "tcpKeepAliveIdle": 100,
+                        "mark": 255,
+                    },
                 },
-            },
-        }
-        if ru_proxy is not None:
-            frag_outbound["proxySettings"] = {
-                "address": ru_proxy.host,
-                "port": ru_proxy.port,
-                "transportLayerProxy": False,
             }
-        outbounds.append(frag_outbound)
+        )
     outbounds.append({"tag": "direct", "protocol": "freedom", "settings": {}})
     outbounds.append(
         {
@@ -1608,6 +1621,18 @@ def build_xray_config(
                     "enabled": True,
                 }
             )
+
+    if ru_proxy is not None:
+        rules.append(
+            {
+                "type": "field",
+                "outboundTag": "proxy",
+                "balancerTag": None,
+                "enabled": True,
+                "domain": ["regexp:.*"],
+                "outboundTag": "ru-proxy",
+            }
+        )
 
     routing = {"domainStrategy": DOMAINSTRATEGY, "rules": rules}
 
@@ -1764,10 +1789,8 @@ def _verify_proxy_response(
                 if not proxy_ip:
                     return False
                 if real_ip and proxy_ip == real_ip:
-                    # IP совпал с реальным — прокси не сработал
                     return False
                 if not real_ip:
-                    # Не можем сверить IP — делаем fallback-проверку через 204
                     if proxy_url:
                         try:
                             test = requests.get(
@@ -2069,7 +2092,6 @@ def check_configs(links: List[str]) -> List[str]:
     filtered_links = []
     skipped_count = 0
 
-    # 1. Отсеиваем конфиги, набравшие порог неудач в чёрном списке
     for link in links:
         cfg_hash = get_config_hash(link)
         fails = dead_cache.get(cfg_hash, {}).get("fails", 0)
@@ -2146,12 +2168,10 @@ def check_configs(links: List[str]) -> List[str]:
                         "last_check": now_ts,
                     }
                 else:
-                    # "error": ошибка парсинга/запуска — счётчик не увеличиваем
                     pass
     finally:
         save_dead_cache(dead_cache)
 
-    # Сортируем от самого быстрого к самому медленному
     working_with_speed.sort(key=lambda item: item[1], reverse=True)
     working = [item[0] for item in working_with_speed]
 
@@ -2224,7 +2244,6 @@ def main():
         print("[!] sources.txt пустой", file=sys.stderr)
         return 0
 
-    # Сначала проверяем приоритетный merged.txt, затем остальные источники из sources.txt
     urls: List[str] = []
     if PRIORITY_SOURCE_URL in raw_urls:
         urls.append(PRIORITY_SOURCE_URL)
@@ -2252,7 +2271,6 @@ def main():
 
     print(f"[=] Всего строк: {len(all_links)}")
 
-    # Дедупликация
     seen = set()
     unique_links = []
     for link in all_links:
@@ -2265,7 +2283,6 @@ def main():
     all_links = unique_links
     print(f"[=] После дедупликации: {len(all_links)}")
 
-    # Проверка работоспособности
     if CHECK_ENABLED:
         all_links = check_configs(all_links)
     else:
@@ -2292,7 +2309,6 @@ def main():
         )
         return 0
 
-    # Геолокация (только для рабочих)
     hosts = [h for _, h, _ in (parse_link(l) for l in all_links) if h]
     geo = load_geo()
     print(f"[=] Записей в кэше до: {len(geo)}")
@@ -2300,7 +2316,6 @@ def main():
     save_geo(geo)
     print(f"[=] Записей в кэше после: {len(geo)}")
 
-    # Переименование с флагами
     renamed = []
     counter = {}
     for link in all_links:
@@ -2332,7 +2347,6 @@ def main():
     print(f"[✓] {OUT_PLAIN} ({len(renamed)} шт.)")
     print(f"[✓] {OUT_B64}")
 
-    # Happ API
     print("[i] Запрос к API Happ для шифрования ссылки...")
     raw_merged_url = "https://raw.githubusercontent.com/A-N-D-R-404/V-Merge.github.io/refs/heads/main/output/merged.txt"
     encrypted_link = encrypt_happ_link(raw_merged_url)
