@@ -61,6 +61,9 @@ XRAY_TMP_DIR = ROOT / "xray"
 HY2_TMP_DIR = ROOT / "hy2"
 
 UA = "Mozilla/5.0 (compatible; V-Merge-Bot/1.0)"
+PRIORITY_SOURCE_URL = (
+    "https://raw.githubusercontent.com/A-N-D-R-404/V-Merge.github.io/refs/heads/main/output/merged.txt"
+)
 
 # ============================================================
 # Настройки
@@ -77,6 +80,9 @@ MAX_WORKING_LIMIT = 500  # 🎯 Лимит рабочих конфигов
 CHECK_TIMEOUT = 18  # секунд на HTTP-запрос через прокси
 PROXY_TCP_TIMEOUT = 2.5  # секунд на TCP-подключение к локальному прокси
 XRAY_STARTUP_TIMEOUT = 8.0  # максимум секунд на открытие локального порта Xray
+MIN_SPEED_MBPS = 1.0  # минимальная скорость в Мбит/с для признания конфига рабочим
+SPEED_TEST_BYTES = 1_048_576  # объём скачивания для замера скорости (1 МБ)
+SPEED_TEST_TIMEOUT = 12  # секунд на замер скорости
 DEAD_CACHE_MAX_FAILS = 3  # сколько раз подряд нода должна провалить проверку для попадания в кэш
 DEAD_CACHE_TTL_DAYS = 30  # срок жизни записей в dead_cache в днях
 CHECK_LOC = True  # определять страну для рабочих конфигов
@@ -1524,13 +1530,55 @@ def _verify_proxy_response(
     return True
 
 
+def _measure_proxy_speed_mbps(proxy_url: str) -> Optional[float]:
+    """
+    Замеряет скорость скачивания через прокси в мегабитах в секунду (Mbps).
+    Возвращает скорость в Мбит/с или None при ошибке замера.
+    """
+    speed_urls = [
+        f"https://speed.cloudflare.com/__down?bytes={SPEED_TEST_BYTES}",
+        f"http://speed.cloudflare.com/__down?bytes={SPEED_TEST_BYTES}",
+        "http://cachefly.cachefly.net/1mb.test",
+    ]
+    proxies = {"http": proxy_url, "https": proxy_url}
+
+    for url in speed_urls:
+        try:
+            start_ts = time.perf_counter()
+            downloaded = 0
+            with requests.get(
+                url,
+                proxies=proxies,
+                stream=True,
+                timeout=SPEED_TEST_TIMEOUT,
+                headers={"Connection": "close", "User-Agent": UA},
+            ) as resp:
+                if resp.status_code != 200:
+                    continue
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        break
+                    downloaded += len(chunk)
+                    if downloaded >= SPEED_TEST_BYTES:
+                        break
+                    if (time.perf_counter() - start_ts) > SPEED_TEST_TIMEOUT:
+                        break
+            elapsed = time.perf_counter() - start_ts
+            if downloaded > 0 and elapsed > 0.02:
+                mbps = (downloaded * 8.0) / (elapsed * 1_000_000.0)
+                return round(mbps, 2)
+        except Exception:
+            continue
+    return None
+
+
 def check_one_config(
     link: str, idx: int, total: int, real_ip: Optional[str] = None
 ) -> str:
     """
     Возвращает:
-    - "ok": рабочий конфиг
-    - "dead": нода недоступна / провалила сетевую проверку
+    - "ok": рабочий конфиг со скоростью >= MIN_SPEED_MBPS
+    - "dead": нода недоступна / провалила сетевую проверку или скорость < MIN_SPEED_MBPS
     - "error": ошибка парсинга или запуска локального процесса (не должна «залипать» в dead_cache)
     """
     print(f"[{idx + 1}/{total}] 🔍 Проверяется узел: {link[:50]}...")
@@ -1624,10 +1672,7 @@ def check_one_config(
         except Exception:
             ok = False
 
-        if ok:
-            print(f"[{idx + 1}/{total}] ✅ Успешно рабочий узел")
-            return "ok"
-        else:
+        if not ok:
             err_tail = _read_stderr_tail(xray_err_path) or _read_stderr_tail(
                 hy2_err_path
             )
@@ -1636,6 +1681,24 @@ def check_one_config(
                 f"[{idx + 1}/{total}] ❌ Недоступен / Ошибка соединения{extra}"
             )
             return "dead"
+
+        speed_mbps = _measure_proxy_speed_mbps(proxy_url)
+        if speed_mbps is None:
+            print(
+                f"[{idx + 1}/{total}] ❌ Не удалось замерить скорость (порог {MIN_SPEED_MBPS} Мбит/с)"
+            )
+            return "dead"
+
+        if speed_mbps < MIN_SPEED_MBPS:
+            print(
+                f"[{idx + 1}/{total}] ❌ Низкая скорость: {speed_mbps:.2f} Мбит/с (< {MIN_SPEED_MBPS:.2f} Мбит/с)"
+            )
+            return "dead"
+
+        print(
+            f"[{idx + 1}/{total}] ✅ Успешно рабочий узел | Скорость: {speed_mbps:.2f} Мбит/с"
+        )
+        return "ok"
 
     except Exception as e:
         print(f"[{idx + 1}/{total}] ❌ Ошибка проверки: {e}")
@@ -1691,7 +1754,7 @@ def check_configs(links: List[str]) -> List[str]:
         )
 
     print(
-        f"\n🚀 Запуск проверки {total} конфигураций (цель: {MAX_WORKING_LIMIT} рабочих) в {TH_MAX_WORKER} потоков...\n"
+        f"\n🚀 Запуск проверки {total} конфигураций (цель: {MAX_WORKING_LIMIT} рабочих, мин. скорость: {MIN_SPEED_MBPS} Мбит/с) в {TH_MAX_WORKER} потоков...\n"
     )
 
     working = []
@@ -1804,14 +1867,22 @@ def main():
         print(f"[!] Нет {SOURCES}", file=sys.stderr)
         return 1
 
-    urls = [
+    raw_urls = [
         l.strip()
         for l in SOURCES.read_text(encoding="utf-8").splitlines()
         if l.strip() and not l.lstrip().startswith("#")
     ]
-    if not urls:
+    if not raw_urls:
         print("[!] sources.txt пустой", file=sys.stderr)
         return 0
+
+    # Сначала проверяем приоритетный merged.txt, затем остальные источники из sources.txt
+    urls: List[str] = []
+    if PRIORITY_SOURCE_URL in raw_urls:
+        urls.append(PRIORITY_SOURCE_URL)
+    for u in raw_urls:
+        if u not in urls:
+            urls.append(u)
 
     changed, new_state, cached = check_sources_changed(urls, force=force)
     save_state(new_state)
