@@ -7,8 +7,7 @@ V-Merge: объединённый скрипт сбора, проверки и �
 1. Читает источники из scripts/sources.txt (динамически).
 2. Скачивает и дедуплицирует конфиги.
 3. Отсеивает ранее известные нерабочие конфиги (dead_cache.json).
-4. Проверяет работоспособность каждого конфига через Xray/Hysteria (с ограничением 500 рабочих)
-   с использованием бесплатных прокси из РФ и автопереключением при сбое.
+4. Проверяет работоспособность каждого конфига через Xray/Hysteria (с ограничением 500 рабочих).
 5. Определяет страну для рабочих конфигов (ip-api.com).
 6. Переименовывает с флагами и сохраняет в output/merged.txt.
 7. Обновляет output/happ_link.txt через API Happ.
@@ -47,7 +46,6 @@ from retrying import retry
 # ============================================================
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ROOT / "scripts" / "sources.txt"
-RU_PROXIES_FILE = ROOT / "scripts" / "ru_proxies.txt"
 GEO_CACHE = ROOT / "scripts" / "geo_cache.json"
 DEAD_CACHE = ROOT / "scripts" / "dead_cache.json"  # 🛑 Файл кэша нерабочих конфигов
 STATE_FILE = ROOT / "scripts" / "sources_state.json"
@@ -68,29 +66,24 @@ PRIORITY_SOURCE_URL = (
 )
 
 # ============================================================
-# Настройки (оптимизированы по скорости)
+# Настройки
 # ============================================================
 GEO_ENABLED = True
 MAX_NEW = 200
-DELAY_BETWEEN = 1.0
+DELAY_BETWEEN = 1.5
 RENAME_ENABLED = True
 FORCE_REBUILD = False
 
 CHECK_ENABLED = True
-RU_PROXY_ENABLED = True  # 🇷🇺 Проводить проверку через свободные прокси из России
-RU_PROXY_MAX_RETRIES = 2  # 🔄 Сколько разных RU-прокси пробовать на один конфиг при сбое
-RU_PROXY_VERIFY_TIMEOUT = 2  # секунд на проверку самого RU-прокси
-RU_PROXY_POOL_TIMEOUT = 8.0  # максимум секунд на сбор и проверку пула RU-прокси
-RU_PROXY_MIN_READY = 5  # ранний выход из проверки пула при наборе N живых RU-прокси
-TH_MAX_WORKER = 16  # 🚀 Одновременных проверок
+TH_MAX_WORKER = 10  # 🚀 10 одновременных проверок
 MAX_WORKING_LIMIT = 500  # 🎯 Лимит рабочих конфигов
-CHECK_TIMEOUT = 10  # секунд на HTTP-запрос через прокси
-PROXY_TCP_TIMEOUT = 1.5  # секунд на TCP-подключение к локальному прокси
-XRAY_STARTUP_TIMEOUT = 6.0  # максимум секунд на открытие локального порта Xray
+CHECK_TIMEOUT = 18  # секунд на HTTP-запрос через прокси
+PROXY_TCP_TIMEOUT = 2.5  # секунд на TCP-подключение к локальному прокси
+XRAY_STARTUP_TIMEOUT = 8.0  # максимум секунд на открытие локального порта Xray
 MIN_SPEED_MBPS = 1.0  # минимальная скорость в Мбит/с для признания конфига рабочим
-SPEED_TEST_BYTES = 1_048_576  # объём скачивания для замера скорости (1 МБ)
-SPEED_TEST_TIMEOUT = 8  # секунд на один замер скорости
-SPEED_MEASURE_ATTEMPTS = 1  # количество замеров скорости для ускорения
+SPEED_TEST_BYTES = 3_145_728  # объём скачивания для замера скорости (3 МБ)
+SPEED_TEST_TIMEOUT = 15  # секунд на один замер скорости
+SPEED_MEASURE_ATTEMPTS = 2  # количество замеров скорости для проверки стабильности
 DEAD_CACHE_MAX_FAILS = 3  # сколько раз подряд нода должна провалить проверку для попадания в кэш
 DEAD_CACHE_TTL_DAYS = 30  # срок жизни записей в dead_cache в днях
 CHECK_LOC = True  # определять страну для рабочих конфигов
@@ -231,12 +224,11 @@ def load_dead_cache() -> Dict[str, Dict[str, int]]:
 
         if removed_expired > 0:
             print(
-                f"[i] Удалено устаревших записей из {DEAD_CACHE.name} (> {DEAD_CACHE_TTL_DAYS} дн.): {removed_expired}",
-                flush=True,
+                f"[i] Удалено устаревших записей из {DEAD_CACHE.name} (> {DEAD_CACHE_TTL_DAYS} дн.): {removed_expired}"
             )
         return result
     except Exception as e:
-        print(f"[!] Ошибка чтения dead_cache.json: {e}", file=sys.stderr, flush=True)
+        print(f"[!] Ошибка чтения dead_cache.json: {e}", file=sys.stderr)
         return {}
 
 
@@ -261,282 +253,10 @@ def save_dead_cache(dead_map: Dict[str, Dict[str, int]]):
             if item.get("fails", 0) >= DEAD_CACHE_MAX_FAILS
         )
         print(
-            f"[✓] Кэш неудач сохранен в {DEAD_CACHE.name} ({len(cleaned)} записей, заблокировано: {blocked_count})",
-            flush=True,
+            f"[✓] Кэш неудач сохранен в {DEAD_CACHE.name} ({len(cleaned)} записей, заблокировано: {blocked_count})"
         )
     except Exception as e:
-        print(f"[!] Ошибка сохранения {DEAD_CACHE.name}: {e}", file=sys.stderr, flush=True)
-
-
-# ============================================================
-# Пул бесплатных российских (RU) прокси с автопереключением
-# ============================================================
-
-
-@dataclass
-class RuProxy:
-    host: str
-    port: int
-    scheme: str = "http"
-
-    @property
-    def url(self) -> str:
-        return f"{self.scheme}://{self.host}:{self.port}"
-
-    @property
-    def key(self) -> str:
-        return f"{self.scheme}://{self.host}:{self.port}"
-
-
-class RuProxyPool:
-    """Загружает, фильтрует по RU, проверяет страну RU и выдаёт рабочие прокси из России с ротацией при сбое."""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._candidates: List[RuProxy] = []
-        self._verified: List[RuProxy] = []
-        self._bad_keys: set[str] = set()
-        self._cursor: int = 0
-        self._initialized: bool = False
-
-    def _parse_proxy_line(self, line: str, default_scheme: str = "http") -> Optional[RuProxy]:
-        raw = line.strip()
-        if not raw or raw.startswith("#"):
-            return None
-        scheme = default_scheme
-        if "://" in raw:
-            prefix, rest = raw.split("://", 1)
-            prefix = prefix.strip().lower()
-            if prefix in ("http", "https", "socks4", "socks5"):
-                scheme = "http" if prefix == "https" else prefix
-            raw = rest.strip()
-        if "@" in raw:
-            raw = raw.split("@", 1)[1].strip()
-        raw = raw.split("/", 1)[0].strip()
-        if ":" not in raw:
-            return None
-        host, port_str = raw.rsplit(":", 1)
-        host = host.strip().strip("[]")
-        if not host or not port_str.strip().isdigit():
-            return None
-        port = int(port_str.strip())
-        if not (1 <= port <= 65535):
-            return None
-        return RuProxy(host=host, port=port, scheme=scheme)
-
-    def _extract_ru_from_json_payload(self, payload: Any) -> List[RuProxy]:
-        """Извлекает из JSON-списков только прокси с явной меткой страны RU."""
-        items = payload.get("data", []) if isinstance(payload, dict) else payload
-        if not isinstance(items, list):
-            return []
-        extracted: List[RuProxy] = []
-        for entry in items:
-            if not isinstance(entry, dict):
-                continue
-            country_val = ""
-            country_obj = entry.get("country")
-            if isinstance(country_obj, dict):
-                country_val = str(
-                    country_obj.get("iso_code")
-                    or country_obj.get("code")
-                    or country_obj.get("iso2")
-                    or ""
-                )
-            elif country_obj is not None:
-                country_val = str(country_obj)
-
-            if not country_val:
-                country_val = str(
-                    entry.get("countryCode")
-                    or entry.get("country_code")
-                    or entry.get("iso")
-                    or ""
-                )
-
-            if country_val.strip().upper() != "RU":
-                continue
-
-            ip = str(entry.get("ip") or entry.get("host") or "").strip()
-            port = str(entry.get("port") or "").strip()
-            if not ip or not port:
-                continue
-
-            scheme = "http"
-            proto_raw = entry.get("protocol") or entry.get("protocols") or entry.get("type") or ""
-            if isinstance(proto_raw, list):
-                proto_str = " ".join(str(x).lower() for x in proto_raw)
-            else:
-                proto_str = str(proto_raw).lower()
-            if "socks5" in proto_str:
-                scheme = "socks5"
-            elif "socks4" in proto_str:
-                scheme = "socks4"
-
-            parsed = self._parse_proxy_line(f"{ip}:{port}", default_scheme=scheme)
-            if parsed:
-                extracted.append(parsed)
-        return extracted
-
-    def _fetch_single_url(self, url: str, default_scheme: str = "http", is_json: bool = False) -> List[RuProxy]:
-        try:
-            resp = requests.get(url, timeout=4, headers={"User-Agent": UA})
-            if resp.status_code != 200 or not resp.text.strip():
-                return []
-            if is_json:
-                return self._extract_ru_from_json_payload(resp.json())
-            out: List[RuProxy] = []
-            for line in resp.text.splitlines():
-                p = self._parse_proxy_line(line, default_scheme=default_scheme)
-                if p:
-                    out.append(p)
-            return out
-        except Exception:
-            return []
-
-    def _fetch_from_sources(self) -> List[RuProxy]:
-        found: List[RuProxy] = []
-        seen: set[str] = set()
-
-        def add_proxy(p: Optional[RuProxy]):
-            if p and p.key not in seen:
-                seen.add(p.key)
-                found.append(p)
-
-        if RU_PROXIES_FILE.exists():
-            try:
-                for line in RU_PROXIES_FILE.read_text(encoding="utf-8").splitlines():
-                    add_proxy(self._parse_proxy_line(line))
-            except Exception as e:
-                print(f"[!] Ошибка чтения {RU_PROXIES_FILE.name}: {e}", flush=True)
-
-        tasks: List[Tuple[str, str, bool]] = [
-            ("https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/RU/data.txt", "http", False),
-            ("https://raw.githubusercontent.com/proxifly/free-proxy-list@main/proxies/countries/RU/data.txt", "http", False),
-            ("https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/countries/ru.txt", "http", False),
-            ("https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/RU/data.json", "http", True),
-            ("https://proxylist.geonode.com/api/proxy-list?country=RU&limit=100&page=1&sort_by=lastChecked&sort_type=desc", "http", True),
-            ("https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&country=RU&protocol=http&proxy_format=ipport&format=text&timeout=5000", "http", False),
-            ("https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&country=RU&protocol=socks5&proxy_format=ipport&format=text&timeout=5000", "socks5", False),
-        ]
-
-        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-            futs = [pool.submit(self._fetch_single_url, u, s, j) for u, s, j in tasks]
-            for fut in as_completed(futs, timeout=6.0):
-                try:
-                    for p in fut.result(timeout=0.5):
-                        add_proxy(p)
-                except Exception:
-                    continue
-
-        return found
-
-    def _is_ru_proxy_alive(self, proxy: RuProxy) -> bool:
-        """Проверяет TCP-доступность прокси и подтверждает, что его выходной IP относится к стране RU."""
-        try:
-            with socket.create_connection((proxy.host, proxy.port), timeout=1.0):
-                pass
-        except OSError:
-            return False
-
-        proxies = {"http": proxy.url, "https": proxy.url}
-        try:
-            resp = requests.get(
-                "http://ip-api.com/json/?fields=status,countryCode,query",
-                proxies=proxies,
-                timeout=RU_PROXY_VERIFY_TIMEOUT,
-                headers={"Connection": "close", "User-Agent": UA},
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get("status") == "success":
-                    return str(data.get("countryCode", "")).upper() == "RU"
-        except Exception:
-            return False
-
-        return False
-
-    def refresh_pool(self, force_refetch: bool = False) -> int:
-        """Обновляет список проверенных RU-прокси с быстрым выходом при наборе минимума."""
-        with self._lock:
-            if force_refetch or not self._candidates:
-                fetched = self._fetch_from_sources()
-                self._candidates = [p for p in fetched if p.key not in self._bad_keys]
-                if not self._candidates and fetched:
-                    self._bad_keys.clear()
-                    self._candidates = fetched
-            candidates_snapshot = list(self._candidates)
-
-        if not candidates_snapshot:
-            with self._lock:
-                self._initialized = True
-            return 0
-
-        verified_now: List[RuProxy] = []
-        pool = ThreadPoolExecutor(max_workers=min(20, len(candidates_snapshot)))
-        try:
-            futs = [pool.submit(self._is_ru_proxy_alive, p) for p in candidates_snapshot]
-            for fut in as_completed(futs, timeout=RU_PROXY_POOL_TIMEOUT):
-                try:
-                    ok, idx = fut.result(timeout=0.3), None
-                    if ok:
-                        for src_fut, p in zip(futs, candidates_snapshot):
-                            if src_fut is fut:
-                                verified_now.append(p)
-                                break
-                        if len(verified_now) >= RU_PROXY_MIN_READY:
-                            break
-                except Exception:
-                    continue
-        except TimeoutError:
-            pass
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-
-        with self._lock:
-            existing_keys = {p.key for p in self._verified}
-            for p in verified_now:
-                if p.key not in existing_keys:
-                    self._verified.append(p)
-                    existing_keys.add(p.key)
-            self._verified = [p for p in self._verified if p.key not in self._bad_keys]
-            self._initialized = True
-            return len(self._verified)
-
-    def get_next_proxy(self, exclude_keys: Optional[set[str]] = None) -> Optional[RuProxy]:
-        """Возвращает следующий рабочий RU-прокси; при необходимости обновляет пул."""
-        excluded = exclude_keys or set()
-        with self._lock:
-            need_init = not self._initialized
-
-        if need_init:
-            count = self.refresh_pool(force_refetch=True)
-            print(f"[🇷🇺] Найдено и подтверждено рабочих прокси из РФ: {count}", flush=True)
-
-        with self._lock:
-            available = [p for p in self._verified if p.key not in excluded and p.key not in self._bad_keys]
-            if available:
-                idx = self._cursor % len(available)
-                self._cursor += 1
-                return available[idx]
-
-        with self._lock:
-            fallback = [p for p in self._candidates if p.key not in excluded]
-            if fallback:
-                idx = self._cursor % len(fallback)
-                self._cursor += 1
-                return fallback[idx]
-        return None
-
-    def mark_bad(self, proxy: Optional[RuProxy]):
-        """Помечает прокси как отказавший и удаляет из активного списка."""
-        if not proxy:
-            return
-        with self._lock:
-            self._bad_keys.add(proxy.key)
-            self._verified = [p for p in self._verified if p.key != proxy.key]
-
-
-ru_proxy_pool = RuProxyPool()
+        print(f"[!] Ошибка сохранения {DEAD_CACHE.name}: {e}", file=sys.stderr)
 
 
 # ============================================================
@@ -544,7 +264,7 @@ ru_proxy_pool = RuProxyPool()
 # ============================================================
 
 
-def fetch(url, timeout=20):
+def fetch(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", errors="ignore")
@@ -622,7 +342,7 @@ def save_state(state):
 
 def check_sources_changed(urls, force=False):
     if force:
-        print("[i] --force: пропускаю проверку источников", flush=True)
+        print("[i] --force: пропускаю проверку источников")
         return True, load_state(), {}
     old = load_state()
     new_state = dict(old)
@@ -641,12 +361,12 @@ def check_sources_changed(urls, force=False):
                 dt = f"hash:{h}"
             if dt != prev:
                 changed = True
-                print(f"[~] {url}\n    было: {prev or '—'} → стало: {dt}", flush=True)
+                print(f"[~] {url}\n    было: {prev or '—'} → стало: {dt}")
             else:
-                print(f"[=] {url}\n    без изменений ({dt})", flush=True)
+                print(f"[=] {url}\n    без изменений ({dt})")
             new_state[url] = dt
         except Exception as e:
-            print(f"[!] {url}: {e}", file=sys.stderr, flush=True)
+            print(f"[!] {url}: {e}", file=sys.stderr)
             contents[url] = ""
             new_state[url] = old.get(url)
     return changed, new_state, contents
@@ -711,7 +431,7 @@ def load_geo():
             for k, v in data.items()
         }
     except Exception as e:
-        print(f"[!] Ошибка чтения geo_cache.json: {e}", file=sys.stderr, flush=True)
+        print(f"[!] Ошибка чтения geo_cache.json: {e}", file=sys.stderr)
         return {}
 
 
@@ -738,16 +458,16 @@ def lookup_country_ip(ip):
     url = f"http://ip-api.com/json/{ip}?fields=status,countryCode"
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=8) as r:
+        with urllib.request.urlopen(req, timeout=10) as r:
             data = json.loads(r.read().decode())
             if data.get("status") == "success":
                 return (data.get("countryCode") or "XX").upper()
     except urllib.error.HTTPError as e:
         if e.code == 429:
-            print("[!] 429 Too Many Requests — пауза 30 сек", flush=True)
-            time.sleep(30)
+            print("[!] 429 Too Many Requests — пауза 60 сек")
+            time.sleep(60)
     except Exception as e:
-        print(f"  [!] ip-api: {e}", flush=True)
+        print(f"  [!] ip-api: {e}")
     return "XX"
 
 
@@ -763,11 +483,11 @@ def update_geo_cache(hosts, geo):
             continue
         seen.add(hl)
         missing.append(hl)
-    print(f"[=] Хостов к обработке (новые + XX): {len(missing)}", flush=True)
+    print(f"[=] Хостов к обработке (новые + XX): {len(missing)}")
     if not missing:
         return geo
     to_process = missing[:MAX_NEW]
-    print(f"[=] Обрабатываю {len(to_process)} (лимит {MAX_NEW})", flush=True)
+    print(f"[=] Обрабатываю {len(to_process)} (лимит {MAX_NEW})")
     added = 0
     improved = 0
     for i, host in enumerate(to_process, 1):
@@ -775,7 +495,7 @@ def update_geo_cache(hosts, geo):
         ip = resolve_ip(host)
         if not ip:
             geo[host] = "XX"
-            print(f"  [{i}/{len(to_process)}] {host} — не резолвится (XX)", flush=True)
+            print(f"  [{i}/{len(to_process)}] {host} — не резолвится (XX)")
             continue
         cc = lookup_country_ip(ip)
         geo[host] = cc
@@ -783,12 +503,12 @@ def update_geo_cache(hosts, geo):
             added += 1
             if was == "XX":
                 improved += 1
-        print(f"  [{i}/{len(to_process)}] {host} → {ip} → {cc}", flush=True)
+        print(f"  [{i}/{len(to_process)}] {host} → {ip} → {cc}")
         time.sleep(DELAY_BETWEEN)
     remaining = len(missing) - len(to_process)
     if remaining > 0:
-        print(f"[i] Осталось на следующий прогон: {remaining}", flush=True)
-    print(f"[=] Определено стран: {added} (исправлено XX→страна: {improved})", flush=True)
+        print(f"[i] Осталось на следующий прогон: {remaining}")
+    print(f"[=] Определено стран: {added} (исправлено XX→страна: {improved})")
     return geo
 
 
@@ -802,8 +522,7 @@ try:
         TEST_URL = _cfg["core"]["test_url"]
 except Exception as e:
     print(
-        f"[!] Не удалось загрузить {CONF_PATH}: {e}. Проверка будет отключена.",
-        flush=True,
+        f"[!] Не удалось загрузить {CONF_PATH}: {e}. Проверка будет отключена."
     )
     TEST_URL = None
     CHECK_ENABLED = False
@@ -815,16 +534,18 @@ def _get_real_ip() -> Optional[str]:
         ("https://api.ipify.org?format=json", lambda r: r.json().get("ip", "")),
         ("https://ifconfig.me/ip", lambda r: r.text.strip()),
         ("https://icanhazip.com", lambda r: r.text.strip()),
+        ("https://api.myip.com", lambda r: r.json().get("ip", "")),
     ]
     for url, extractor in endpoints:
-        try:
-            r = requests.get(url, timeout=5)
-            if r.status_code == 200:
-                ip = str(extractor(r)).strip()
-                if ip and (ip.count(".") == 3 or ":" in ip):
-                    return ip
-        except Exception:
-            continue
+        for _ in range(2):
+            try:
+                r = requests.get(url, timeout=8)
+                if r.status_code == 200:
+                    ip = str(extractor(r)).strip()
+                    if ip and (ip.count(".") == 3 or ":" in ip):
+                        return ip
+            except Exception:
+                time.sleep(0.3)
     return None
 
 
@@ -849,13 +570,13 @@ class ProcessManager:
         try:
             if psutil.pid_exists(pid_to_stop):
                 os.kill(pid_to_stop, signal.SIGTERM)
-                time.sleep(0.2)
+                time.sleep(0.5)
                 if psutil.pid_exists(pid_to_stop):
                     os.kill(pid_to_stop, signal.SIGKILL)
         except (ProcessLookupError, psutil.NoSuchProcess):
             pass
         except Exception as e:
-            print(f"  [!] Ошибка остановки PID {pid_to_stop}: {e}", flush=True)
+            print(f"  [!] Ошибка остановки PID {pid_to_stop}: {e}")
 
     def stop_all(self):
         with self.lock:
@@ -1219,38 +940,7 @@ def parse_config_params(config: str) -> ConfigParams:
     raise ValueError(f"Неподдерживаемый протокол: {protocol}")
 
 
-def _build_ru_proxy_outbound(ru_proxy: RuProxy) -> dict:
-    """Формирует outbound для маршрутизации трафика через внешний RU-прокси в Xray."""
-    if ru_proxy.scheme == "socks5":
-        return {
-            "tag": "ru-proxy",
-            "protocol": "socks",
-            "settings": {
-                "servers": [
-                    {
-                        "address": ru_proxy.host,
-                        "port": ru_proxy.port,
-                    }
-                ]
-            },
-        }
-    return {
-        "tag": "ru-proxy",
-        "protocol": "http",
-        "settings": {
-            "servers": [
-                {
-                    "address": ru_proxy.host,
-                    "port": ru_proxy.port,
-                }
-            ]
-        },
-    }
-
-
-def build_xray_config(
-    params: ConfigParams, local_port: int, ru_proxy: Optional[RuProxy] = None
-) -> str:
+def build_xray_config(params: ConfigParams, local_port: int) -> str:
     with open(CONF_PATH, "r") as f:
         cfg = json.load(f)
     core = cfg["core"]
@@ -1383,7 +1073,7 @@ def build_xray_config(
     elif params.security == TLS:
         stream["tlsSettings"] = tls_settings
 
-    if FRAGMENT and ru_proxy is None:
+    if FRAGMENT:
         stream["sockopt"] = {
             "dialerProxy": "fragment",
             "tcpKeepAliveIdle": 100,
@@ -1473,7 +1163,7 @@ def build_xray_config(
                 "tcpKeepAliveIdle": 100,
                 "mark": 255,
             }
-            if (FRAGMENT and ru_proxy is None)
+            if FRAGMENT
             else None
         )
         outbound = {
@@ -1565,9 +1255,7 @@ def build_xray_config(
         )
 
     outbounds = [outbound]
-    if ru_proxy is not None:
-        outbounds.append(_build_ru_proxy_outbound(ru_proxy))
-    if FRAGMENT and ru_proxy is None:
+    if FRAGMENT:
         outbounds.append(
             {
                 "tag": "fragment",
@@ -1666,16 +1354,6 @@ def build_xray_config(
                     "enabled": True,
                 }
             )
-
-    if ru_proxy is not None:
-        rules.append(
-            {
-                "type": "field",
-                "domain": ["regexp:.*"],
-                "outboundTag": "ru-proxy",
-                "enabled": True,
-            }
-        )
 
     routing = {"domainStrategy": DOMAINSTRATEGY, "rules": rules}
 
@@ -1802,10 +1480,10 @@ def _wait_for_port(
         if proc is not None and proc.poll() is not None:
             return False
         try:
-            with socket.create_connection((host, port), timeout=0.3):
+            with socket.create_connection((host, port), timeout=0.5):
                 return True
         except OSError:
-            time.sleep(0.15)
+            time.sleep(0.2)
     return False
 
 
@@ -1814,6 +1492,11 @@ def _verify_proxy_response(
     real_ip: Optional[str] = None,
     proxy_url: Optional[str] = None,
 ) -> bool:
+    """
+    Проверяет, что ответ валиден и не похож на прямой обход прокси.
+    Если real_ip неизвестен, делает дополнительный запрос к generate_204
+    через тот же прокси, чтобы подтвердить, что прокси реально работает.
+    """
     if resp.status_code not in (200, 204):
         return False
     body = (resp.text or "").strip()
@@ -1827,18 +1510,22 @@ def _verify_proxy_response(
                 if not proxy_ip:
                     return False
                 if real_ip and proxy_ip == real_ip:
+                    # IP совпал с реальным — прокси не сработал
                     return False
-                if not real_ip and proxy_url:
-                    try:
-                        test = requests.get(
-                            "http://cp.cloudflare.com/generate_204",
-                            proxies={"http": proxy_url, "https": proxy_url},
-                            timeout=6,
-                            headers={"Connection": "close"},
-                        )
-                        return test.status_code == 204
-                    except Exception:
-                        return False
+                if not real_ip:
+                    # Не можем сверить IP — делаем fallback-проверку через 204
+                    if proxy_url:
+                        try:
+                            test = requests.get(
+                                "http://cp.cloudflare.com/generate_204",
+                                proxies={"http": proxy_url, "https": proxy_url},
+                                timeout=8,
+                                headers={"Connection": "close"},
+                            )
+                            return test.status_code == 204
+                        except Exception:
+                            return False
+                    return False
         except ValueError:
             pass
     return True
@@ -1847,6 +1534,11 @@ def _verify_proxy_response(
 def _verify_proxy_double_check(
     proxy_url: str, real_ip: Optional[str] = None
 ) -> bool:
+    """
+    Двойная проверка работы узла через прокси:
+    1) Запрос к TEST_URL с проверкой валидности и выходного IP;
+    2) Повторный контрольный запрос к generate_204 для отсечения нестабильных/плавающих нод.
+    """
     proxies = {"http": proxy_url, "https": proxy_url}
     try:
         r1 = requests.get(
@@ -1873,8 +1565,10 @@ def _verify_proxy_double_check(
 
 
 def _measure_single_speed_attempt(proxy_url: str) -> Optional[float]:
+    """Один замер скорости скачивания через прокси в Мбит/с (Mbps)."""
     speed_urls = [
         f"https://speed.cloudflare.com/__down?bytes={SPEED_TEST_BYTES}",
+        f"http://speed.cloudflare.com/__down?bytes={SPEED_TEST_BYTES}",
         "http://cachefly.cachefly.net/1mb.test",
     ]
     proxies = {"http": proxy_url, "https": proxy_url}
@@ -1910,6 +1604,10 @@ def _measure_single_speed_attempt(proxy_url: str) -> Optional[float]:
 
 
 def _measure_proxy_speed_mbps(proxy_url: str) -> Optional[float]:
+    """
+    Выполняет серию замеров скорости (SPEED_MEASURE_ATTEMPTS) и возвращает среднюю скорость в Мбит/с.
+    Если хотя бы один замер не удался или оказался ниже MIN_SPEED_MBPS — возвращает None.
+    """
     measurements: List[float] = []
     for _ in range(max(1, SPEED_MEASURE_ATTEMPTS)):
         val = _measure_single_speed_attempt(proxy_url)
@@ -1921,21 +1619,40 @@ def _measure_proxy_speed_mbps(proxy_url: str) -> Optional[float]:
     return round(sum(measurements) / len(measurements), 2)
 
 
-def _run_single_ru_attempt(
-    link: str,
-    params: ConfigParams,
-    idx: int,
-    total: int,
-    real_ip: Optional[str],
-    ru_proxy: Optional[RuProxy],
-) -> Tuple[str, float, bool]:
-    local_port = (idx % 200) + 2
+def check_one_config(
+    link: str, idx: int, total: int, real_ip: Optional[str] = None
+) -> Tuple[str, float]:
+    """
+    Возвращает кортеж (status, speed_mbps):
+    - ("ok", speed_mbps): рабочий конфиг со стабильной скоростью >= MIN_SPEED_MBPS
+    - ("dead", 0.0): нода недоступна / провалила двойную проверку или скорость < MIN_SPEED_MBPS
+    - ("error", 0.0): ошибка парсинга или запуска локального процесса (не должна «залипать» в dead_cache)
+    """
+    print(f"[{idx + 1}/{total}] 🔍 Проверяется узел: {link[:50]}...")
+
+    if not CHECK_ENABLED or not TEST_URL:
+        print(f"[{idx + 1}/{total}] ⚠️ Проверка отключена или нет TEST_URL")
+        return "ok", 0.0
+
+    params: Optional[ConfigParams] = None
+    local_port = (idx % 50) + 2
     xray_conf_path = XRAY_TMP_DIR / f"check_{idx}.json"
     hy2_yaml_path = HY2_TMP_DIR / f"check_{idx}.yaml"
     xray_err_path = XRAY_TMP_DIR / f"check_{idx}.err.log"
     hy2_err_path = HY2_TMP_DIR / f"check_{idx}_hy2.err.log"
 
     try:
+        try:
+            params = parse_config_params(link)
+            if not params.address or not params.port:
+                print(
+                    f"[{idx + 1}/{total}] ❌ Пропуск: не удалось извлечь address/port"
+                )
+                return "error", 0.0
+        except Exception as e:
+            print(f"[{idx + 1}/{total}] ❌ Ошибка парсинга конфига: {e}")
+            return "error", 0.0
+
         hy2_proc: Optional[subprocess.Popen] = None
         if params.protocol in ("hy2", "hysteria2"):
             hy2_yaml = build_hy2_yaml(params, local_port)
@@ -1951,9 +1668,9 @@ def _run_single_ru_attempt(
             )
             socks_port = hy2_yaml["socks5"]["listen"].split(":")[-1]
             socks_params.port = int(socks_port)
-            xray_conf = build_xray_config(socks_params, local_port, ru_proxy=ru_proxy)
+            xray_conf = build_xray_config(socks_params, local_port)
         else:
-            xray_conf = build_xray_config(params, local_port, ru_proxy=ru_proxy)
+            xray_conf = build_xray_config(params, local_port)
 
         with open(xray_conf_path, "w") as f:
             f.write(xray_conf)
@@ -1971,10 +1688,9 @@ def _run_single_ru_attempt(
             )
             extra = f" ({err_tail})" if err_tail else ""
             print(
-                f"[{idx + 1}/{total}] ❌ Локальный порт {local_host}:{http_port} не поднялся{extra}",
-                flush=True,
+                f"[{idx + 1}/{total}] ❌ Локальный порт {local_host}:{http_port} не поднялся{extra}"
             )
-            return "dead", 0.0, False
+            return "dead", 0.0
 
         try:
             with socket.create_connection(
@@ -1982,37 +1698,37 @@ def _run_single_ru_attempt(
             ):
                 pass
         except OSError:
-            print(f"[{idx + 1}/{total}] ❌ Таймаут TCP к локальному прокси", flush=True)
-            return "dead", 0.0, False
+            print(f"[{idx + 1}/{total}] ❌ Таймаут TCP к локальному прокси")
+            return "dead", 0.0
 
         proxy_url = f"http://{local_host}:{http_port}"
         ok = _verify_proxy_double_check(proxy_url, real_ip=real_ip)
 
         if not ok:
-            print(
-                f"[{idx + 1}/{total}] ❌ Провалена проверка / Нестабильное соединение",
-                flush=True,
+            err_tail = _read_stderr_tail(xray_err_path) or _read_stderr_tail(
+                hy2_err_path
             )
-            return "dead", 0.0, True
+            extra = f" | log: {err_tail}" if err_tail else ""
+            print(
+                f"[{idx + 1}/{total}] ❌ Провалена двойная проверка / Нестабильное соединение{extra}"
+            )
+            return "dead", 0.0
 
         speed_mbps = _measure_proxy_speed_mbps(proxy_url)
         if speed_mbps is None:
             print(
-                f"[{idx + 1}/{total}] ❌ Низкая скорость (< {MIN_SPEED_MBPS:.2f} Мбит/с)",
-                flush=True,
+                f"[{idx + 1}/{total}] ❌ Низкая или нестабильная скорость (< {MIN_SPEED_MBPS:.2f} Мбит/с)"
             )
-            return "dead", 0.0, True
+            return "dead", 0.0
 
-        ru_label = f" [RU-прокси {ru_proxy.host}:{ru_proxy.port}]" if ru_proxy else ""
         print(
-            f"[{idx + 1}/{total}] ✅ Рабочий узел{ru_label} | Скорость: {speed_mbps:.2f} Мбит/с",
-            flush=True,
+            f"[{idx + 1}/{total}] ✅ Успешно рабочий узел | Средняя скорость: {speed_mbps:.2f} Мбит/с"
         )
-        return "ok", speed_mbps, False
+        return "ok", speed_mbps
 
     except Exception as e:
-        print(f"[{idx + 1}/{total}] ❌ Ошибка проверки: {e}", flush=True)
-        return "error", 0.0, True
+        print(f"[{idx + 1}/{total}] ❌ Ошибка проверки: {e}")
+        return "error", 0.0
     finally:
         for p in (xray_conf_path, hy2_yaml_path, xray_err_path, hy2_err_path):
             try:
@@ -2027,82 +1743,17 @@ def _run_single_ru_attempt(
             pass
 
 
-def check_one_config(
-    link: str, idx: int, total: int, real_ip: Optional[str] = None
-) -> Tuple[str, float]:
-    print(f"[{idx + 1}/{total}] 🔍 Проверяется узел: {link[:50]}...", flush=True)
-
-    if not CHECK_ENABLED or not TEST_URL:
-        print(f"[{idx + 1}/{total}] ⚠️ Проверка отключена или нет TEST_URL", flush=True)
-        return "ok", 0.0
-
-    try:
-        params = parse_config_params(link)
-        if not params.address or not params.port:
-            print(
-                f"[{idx + 1}/{total}] ❌ Пропуск: не удалось извлечь address/port",
-                flush=True,
-            )
-            return "error", 0.0
-    except Exception as e:
-        print(f"[{idx + 1}/{total}] ❌ Ошибка парсинга конфига: {e}", flush=True)
-        return "error", 0.0
-
-    if not RU_PROXY_ENABLED:
-        status, speed_mbps, _ = _run_single_ru_attempt(
-            link, params, idx, total, real_ip, ru_proxy=None
-        )
-        return status, speed_mbps
-
-    tried_keys: set[str] = set()
-    last_status = "dead"
-    last_speed = 0.0
-
-    for attempt in range(1, max(1, RU_PROXY_MAX_RETRIES) + 1):
-        ru_proxy = ru_proxy_pool.get_next_proxy(exclude_keys=tried_keys)
-        if ru_proxy is None:
-            if attempt == 1:
-                print(
-                    f"[{idx + 1}/{total}] ⚠️ Нет доступных RU-прокси, проверка напрямую",
-                    flush=True,
-                )
-                status, speed_mbps, _ = _run_single_ru_attempt(
-                    link, params, idx, total, real_ip, ru_proxy=None
-                )
-                return status, speed_mbps
-            break
-
-        tried_keys.add(ru_proxy.key)
-        status, speed_mbps, proxy_suspected = _run_single_ru_attempt(
-            link, params, idx, total, real_ip, ru_proxy=ru_proxy
-        )
-        last_status, last_speed = status, speed_mbps
-
-        if status == "ok":
-            return "ok", speed_mbps
-
-        if proxy_suspected:
-            ru_proxy_pool.mark_bad(ru_proxy)
-        else:
-            break
-
-    return last_status, last_speed
-
-
 def check_configs(links: List[str]) -> List[str]:
+    """Проверяет список конфигов, отсеивает медленные/нестабильные и сортирует от быстрых к медленным."""
     if not CHECK_ENABLED:
-        print("[i] Проверка отключена (CHECK_ENABLED=False)", flush=True)
+        print("[i] Проверка отключена (CHECK_ENABLED=False)")
         return links
-
-    if RU_PROXY_ENABLED:
-        print("[🇷🇺] Быстрая подготовка пула российских прокси...", flush=True)
-        ru_count = ru_proxy_pool.refresh_pool(force_refetch=True)
-        print(f"[🇷🇺] Пул российских прокси готов: {ru_count} рабочих RU-прокси", flush=True)
 
     dead_cache = load_dead_cache()
     filtered_links = []
     skipped_count = 0
 
+    # 1. Отсеиваем конфиги, набравшие порог неудач в чёрном списке
     for link in links:
         cfg_hash = get_config_hash(link)
         fails = dead_cache.get(cfg_hash, {}).get("fails", 0)
@@ -2112,8 +1763,7 @@ def check_configs(links: List[str]) -> List[str]:
             filtered_links.append(link)
 
     print(
-        f"[=] Всего строк: {len(links)} | В черном списке (пропущено): {skipped_count} | Осталось к проверке: {len(filtered_links)}",
-        flush=True,
+        f"[=] Всего строк: {len(links)} | В черном списке (пропущено): {skipped_count} | Осталось к проверке: {len(filtered_links)}"
     )
 
     total = len(filtered_links)
@@ -2123,11 +1773,14 @@ def check_configs(links: List[str]) -> List[str]:
 
     real_ip = _get_real_ip()
     if real_ip:
-        print(f"[i] Внешний IP раннера для сверки прокси: {real_ip}", flush=True)
+        print(f"[i] Внешний IP раннера для сверки прокси: {real_ip}")
+    else:
+        print(
+            "[!] Не удалось определить внешний IP раннера (при проверке IP будет использован fallback через generate_204)"
+        )
 
     print(
-        f"\n🚀 Запуск проверки {total} конфигураций (цель: {MAX_WORKING_LIMIT} рабочих, мин. скорость: {MIN_SPEED_MBPS} Мбит/с, тест: {SPEED_TEST_BYTES / 1_048_576:.1f} МБ x{SPEED_MEASURE_ATTEMPTS}) в {TH_MAX_WORKER} потоков...\n",
-        flush=True,
+        f"\n🚀 Запуск проверки {total} конфигураций (цель: {MAX_WORKING_LIMIT} рабочих, мин. скорость: {MIN_SPEED_MBPS} Мбит/с, тест: {SPEED_TEST_BYTES // 1_048_576} МБ x{SPEED_MEASURE_ATTEMPTS}) в {TH_MAX_WORKER} потоков...\n"
     )
 
     working_with_speed: List[Tuple[str, float]] = []
@@ -2150,7 +1803,7 @@ def check_configs(links: List[str]) -> List[str]:
                 try:
                     status, speed_mbps = fut.result()
                 except Exception as e:
-                    print(f"[!] Ошибка future: {e}", flush=True)
+                    print(f"[!] Ошибка future: {e}")
                     status, speed_mbps = "error", 0.0
 
                 cfg_hash = get_config_hash(link)
@@ -2159,14 +1812,12 @@ def check_configs(links: List[str]) -> List[str]:
                     dead_cache.pop(cfg_hash, None)
                     working_with_speed.append((link, speed_mbps))
                     print(
-                        f"🎯 Набрано рабочих конфигов: {len(working_with_speed)}/{MAX_WORKING_LIMIT}",
-                        flush=True,
+                        f"🎯 Набрано рабочих конфигов: {len(working_with_speed)}/{MAX_WORKING_LIMIT}"
                     )
 
                     if len(working_with_speed) >= MAX_WORKING_LIMIT:
                         print(
-                            f"\n🛑 Лимит в {MAX_WORKING_LIMIT} рабочих конфигов достигнут! Экстренно останавливаем проверку.",
-                            flush=True,
+                            f"\n🛑 Лимит в {MAX_WORKING_LIMIT} рабочих конфигов достигнут! Экстренно останавливаем проверку."
                         )
                         stop_event.set()
                         for f in futures:
@@ -2178,9 +1829,13 @@ def check_configs(links: List[str]) -> List[str]:
                         "fails": prev_fails + 1,
                         "last_check": now_ts,
                     }
+                else:
+                    # "error": ошибка парсинга/запуска — счётчик не увеличиваем
+                    pass
     finally:
         save_dead_cache(dead_cache)
 
+    # Сортируем от самого быстрого к самому медленному
     working_with_speed.sort(key=lambda item: item[1], reverse=True)
     working = [item[0] for item in working_with_speed]
 
@@ -2192,8 +1847,7 @@ def check_configs(links: List[str]) -> List[str]:
     top_speed = working_with_speed[0][1] if working_with_speed else 0.0
     min_found_speed = working_with_speed[-1][1] if working_with_speed else 0.0
     print(
-        f"\n🎉 Проверка завершена! Рабочих конфигов: {len(working)} | Скорость: {top_speed:.2f} .. {min_found_speed:.2f} Мбит/с | Записей в черном списке: {blocked_total}",
-        flush=True,
+        f"\n🎉 Проверка завершена! Рабочих конфигов: {len(working)} | Скорость: {top_speed:.2f} .. {min_found_speed:.2f} Мбит/с | Записей в черном списке: {blocked_total}"
     )
     return working
 
@@ -2213,23 +1867,23 @@ def encrypt_happ_link(raw_url):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as response:
+        with urllib.request.urlopen(req, timeout=20) as response:
             if response.status == 200:
                 data = json.loads(response.read().decode("utf-8"))
                 encrypted_link = data.get("encrypted_link")
                 if encrypted_link and encrypted_link.startswith(
                     "happ://crypt5/"
                 ):
-                    print("[✓] Ссылка Happ успешно создана.", flush=True)
+                    print("[✓] Ссылка Happ успешно создана.")
                     return encrypted_link
                 else:
-                    print(f"[!] API Happ вернул неожиданный ответ: {data}", flush=True)
+                    print(f"[!] API Happ вернул неожиданный ответ: {data}")
                     return None
             else:
-                print(f"[!] Ошибка API Happ: HTTP {response.status}", flush=True)
+                print(f"[!] Ошибка API Happ: HTTP {response.status}")
                 return None
     except Exception as e:
-        print(f"[!] Ошибка при запросе к API Happ: {e}", flush=True)
+        print(f"[!] Ошибка при запросе к API Happ: {e}")
         return None
 
 
@@ -2242,7 +1896,7 @@ def main():
     force = FORCE_REBUILD or ("--force" in sys.argv)
 
     if not SOURCES.exists():
-        print(f"[!] Нет {SOURCES}", file=sys.stderr, flush=True)
+        print(f"[!] Нет {SOURCES}", file=sys.stderr)
         return 1
 
     raw_urls = [
@@ -2251,9 +1905,10 @@ def main():
         if l.strip() and not l.lstrip().startswith("#")
     ]
     if not raw_urls:
-        print("[!] sources.txt пустой", file=sys.stderr, flush=True)
+        print("[!] sources.txt пустой", file=sys.stderr)
         return 0
 
+    # Сначала проверяем приоритетный merged.txt, затем остальные источники из sources.txt
     urls: List[str] = []
     if PRIORITY_SOURCE_URL in raw_urls:
         urls.append(PRIORITY_SOURCE_URL)
@@ -2269,7 +1924,7 @@ def main():
         try:
             raw = cached.get(url)
             if raw is None:
-                print(f"[+] Загрузка: {url}", flush=True)
+                print(f"[+] Загрузка: {url}")
                 raw = fetch(url)
             decoded = decode_subscription(raw)
             for line in decoded.splitlines():
@@ -2277,10 +1932,11 @@ def main():
                 if "://" in line and not line.startswith("#"):
                     all_links.append(line)
         except Exception as e:
-            print(f"[!] Ошибка {url}: {e}", file=sys.stderr, flush=True)
+            print(f"[!] Ошибка {url}: {e}", file=sys.stderr)
 
-    print(f"[=] Всего строк: {len(all_links)}", flush=True)
+    print(f"[=] Всего строк: {len(all_links)}")
 
+    # Дедупликация
     seen = set()
     unique_links = []
     for link in all_links:
@@ -2291,17 +1947,17 @@ def main():
         seen.add(key)
         unique_links.append(link)
     all_links = unique_links
-    print(f"[=] После дедупликации: {len(all_links)}", flush=True)
+    print(f"[=] После дедупликации: {len(all_links)}")
 
+    # Проверка работоспособности
     if CHECK_ENABLED:
         all_links = check_configs(all_links)
     else:
-        print("[i] Проверка отключена, используются все конфиги", flush=True)
+        print("[i] Проверка отключена, используются все конфиги")
 
     if not all_links:
         print(
-            "[!] После проверки не осталось рабочих конфигов. merged.txt не обновляется.",
-            flush=True,
+            "[!] После проверки не осталось рабочих конфигов. merged.txt не обновляется."
         )
         current_time = datetime.now().strftime("%d.%m.%Y %H:%M")
         raw_url = "https://raw.githubusercontent.com/A-N-D-R-404/V-Merge.github.io/refs/heads/main/output/merged.txt"
@@ -2320,13 +1976,15 @@ def main():
         )
         return 0
 
+    # Геолокация (только для рабочих)
     hosts = [h for _, h, _ in (parse_link(l) for l in all_links) if h]
     geo = load_geo()
-    print(f"[=] Записей в кэше до: {len(geo)}", flush=True)
+    print(f"[=] Записей в кэше до: {len(geo)}")
     geo = update_geo_cache(hosts, geo)
     save_geo(geo)
-    print(f"[=] Записей в кэше после: {len(geo)}", flush=True)
+    print(f"[=] Записей в кэше после: {len(geo)}")
 
+    # Переименование с флагами
     renamed = []
     counter = {}
     for link in all_links:
@@ -2355,14 +2013,15 @@ def main():
     OUT_B64.write_text(
         base64.b64encode(text.encode("utf-8")).decode(), encoding="utf-8"
     )
-    print(f"[✓] {OUT_PLAIN} ({len(renamed)} шт.)", flush=True)
-    print(f"[✓] {OUT_B64}", flush=True)
+    print(f"[✓] {OUT_PLAIN} ({len(renamed)} шт.)")
+    print(f"[✓] {OUT_B64}")
 
-    print("[i] Запрос к API Happ для шифрования ссылки...", flush=True)
+    # Happ API
+    print("[i] Запрос к API Happ для шифрования ссылки...")
     raw_merged_url = "https://raw.githubusercontent.com/A-N-D-R-404/V-Merge.github.io/refs/heads/main/output/merged.txt"
     encrypted_link = encrypt_happ_link(raw_merged_url)
     if not encrypted_link:
-        print("[!] API Happ не ответил. Использую резервную ссылку (fallback).", flush=True)
+        print("[!] API Happ не ответил. Использую резервную ссылку (fallback).")
         encrypted_link = raw_merged_url
 
     happ_data = {
@@ -2373,7 +2032,7 @@ def main():
     OUT_HAPP.write_text(
         json.dumps(happ_data, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    print(f"[✓] {OUT_HAPP} (ссылка: {encrypted_link[:30]}...)", flush=True)
+    print(f"[✓] {OUT_HAPP} (ссылка: {encrypted_link[:30]}...)")
 
     return 0
 
