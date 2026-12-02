@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from json import JSONEncoder
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import psutil
 import requests
@@ -61,9 +61,6 @@ XRAY_TMP_DIR = ROOT / "xray"
 HY2_TMP_DIR = ROOT / "hy2"
 
 UA = "Mozilla/5.0 (compatible; V-Merge-Bot/1.0)"
-PRIORITY_SOURCE_URL = (
-    "https://raw.githubusercontent.com/A-N-D-R-404/V-Merge.github.io/refs/heads/main/output/merged.txt"
-)
 
 # ============================================================
 # Настройки
@@ -80,10 +77,6 @@ MAX_WORKING_LIMIT = 500  # 🎯 Лимит рабочих конфигов
 CHECK_TIMEOUT = 18  # секунд на HTTP-запрос через прокси
 PROXY_TCP_TIMEOUT = 2.5  # секунд на TCP-подключение к локальному прокси
 XRAY_STARTUP_TIMEOUT = 8.0  # максимум секунд на открытие локального порта Xray
-MIN_SPEED_MBPS = 1.0  # минимальная скорость в Мбит/с для признания конфига рабочим
-SPEED_TEST_BYTES = 3_145_728  # объём скачивания для замера скорости (3 МБ)
-SPEED_TEST_TIMEOUT = 15  # секунд на один замер скорости
-SPEED_MEASURE_ATTEMPTS = 2  # количество замеров скорости для проверки стабильности
 DEAD_CACHE_MAX_FAILS = 3  # сколько раз подряд нода должна провалить проверку для попадания в кэш
 DEAD_CACHE_TTL_DAYS = 30  # срок жизни записей в dead_cache в днях
 CHECK_LOC = True  # определять страну для рабочих конфигов
@@ -1531,108 +1524,20 @@ def _verify_proxy_response(
     return True
 
 
-def _verify_proxy_double_check(
-    proxy_url: str, real_ip: Optional[str] = None
-) -> bool:
-    """
-    Двойная проверка работы узла через прокси:
-    1) Запрос к TEST_URL с проверкой валидности и выходного IP;
-    2) Повторный контрольный запрос к generate_204 для отсечения нестабильных/плавающих нод.
-    """
-    proxies = {"http": proxy_url, "https": proxy_url}
-    try:
-        r1 = requests.get(
-            TEST_URL,
-            proxies=proxies,
-            timeout=CHECK_TIMEOUT,
-            headers={"Connection": "close"},
-        )
-        if not _verify_proxy_response(r1, real_ip=real_ip, proxy_url=proxy_url):
-            return False
-    except Exception:
-        return False
-
-    try:
-        r2 = requests.get(
-            "http://cp.cloudflare.com/generate_204",
-            proxies=proxies,
-            timeout=CHECK_TIMEOUT,
-            headers={"Connection": "close"},
-        )
-        return r2.status_code == 204
-    except Exception:
-        return False
-
-
-def _measure_single_speed_attempt(proxy_url: str) -> Optional[float]:
-    """Один замер скорости скачивания через прокси в Мбит/с (Mbps)."""
-    speed_urls = [
-        f"https://speed.cloudflare.com/__down?bytes={SPEED_TEST_BYTES}",
-        f"http://speed.cloudflare.com/__down?bytes={SPEED_TEST_BYTES}",
-        "http://cachefly.cachefly.net/1mb.test",
-    ]
-    proxies = {"http": proxy_url, "https": proxy_url}
-
-    for url in speed_urls:
-        try:
-            start_ts = time.perf_counter()
-            downloaded = 0
-            with requests.get(
-                url,
-                proxies=proxies,
-                stream=True,
-                timeout=SPEED_TEST_TIMEOUT,
-                headers={"Connection": "close", "User-Agent": UA},
-            ) as resp:
-                if resp.status_code != 200:
-                    continue
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if not chunk:
-                        break
-                    downloaded += len(chunk)
-                    if downloaded >= SPEED_TEST_BYTES:
-                        break
-                    if (time.perf_counter() - start_ts) > SPEED_TEST_TIMEOUT:
-                        break
-            elapsed = time.perf_counter() - start_ts
-            if downloaded > 0 and elapsed > 0.05:
-                mbps = (downloaded * 8.0) / (elapsed * 1_000_000.0)
-                return round(mbps, 2)
-        except Exception:
-            continue
-    return None
-
-
-def _measure_proxy_speed_mbps(proxy_url: str) -> Optional[float]:
-    """
-    Выполняет серию замеров скорости (SPEED_MEASURE_ATTEMPTS) и возвращает среднюю скорость в Мбит/с.
-    Если хотя бы один замер не удался или оказался ниже MIN_SPEED_MBPS — возвращает None.
-    """
-    measurements: List[float] = []
-    for _ in range(max(1, SPEED_MEASURE_ATTEMPTS)):
-        val = _measure_single_speed_attempt(proxy_url)
-        if val is None or val < MIN_SPEED_MBPS:
-            return None
-        measurements.append(val)
-    if not measurements:
-        return None
-    return round(sum(measurements) / len(measurements), 2)
-
-
 def check_one_config(
     link: str, idx: int, total: int, real_ip: Optional[str] = None
-) -> Tuple[str, float]:
+) -> str:
     """
-    Возвращает кортеж (status, speed_mbps):
-    - ("ok", speed_mbps): рабочий конфиг со стабильной скоростью >= MIN_SPEED_MBPS
-    - ("dead", 0.0): нода недоступна / провалила двойную проверку или скорость < MIN_SPEED_MBPS
-    - ("error", 0.0): ошибка парсинга или запуска локального процесса (не должна «залипать» в dead_cache)
+    Возвращает:
+    - "ok": рабочий конфиг
+    - "dead": нода недоступна / провалила сетевую проверку
+    - "error": ошибка парсинга или запуска локального процесса (не должна «залипать» в dead_cache)
     """
     print(f"[{idx + 1}/{total}] 🔍 Проверяется узел: {link[:50]}...")
 
     if not CHECK_ENABLED or not TEST_URL:
         print(f"[{idx + 1}/{total}] ⚠️ Проверка отключена или нет TEST_URL")
-        return "ok", 0.0
+        return "ok"
 
     params: Optional[ConfigParams] = None
     local_port = (idx % 50) + 2
@@ -1648,10 +1553,10 @@ def check_one_config(
                 print(
                     f"[{idx + 1}/{total}] ❌ Пропуск: не удалось извлечь address/port"
                 )
-                return "error", 0.0
+                return "error"
         except Exception as e:
             print(f"[{idx + 1}/{total}] ❌ Ошибка парсинга конфига: {e}")
-            return "error", 0.0
+            return "error"
 
         hy2_proc: Optional[subprocess.Popen] = None
         if params.protocol in ("hy2", "hysteria2"):
@@ -1690,7 +1595,7 @@ def check_one_config(
             print(
                 f"[{idx + 1}/{total}] ❌ Локальный порт {local_host}:{http_port} не поднялся{extra}"
             )
-            return "dead", 0.0
+            return "dead"
 
         try:
             with socket.create_connection(
@@ -1699,36 +1604,42 @@ def check_one_config(
                 pass
         except OSError:
             print(f"[{idx + 1}/{total}] ❌ Таймаут TCP к локальному прокси")
-            return "dead", 0.0
+            return "dead"
 
         proxy_url = f"http://{local_host}:{http_port}"
-        ok = _verify_proxy_double_check(proxy_url, real_ip=real_ip)
+        proxies = {
+            "http": proxy_url,
+            "https": proxy_url,
+        }
+        try:
+            r = requests.get(
+                TEST_URL,
+                proxies=proxies,
+                timeout=CHECK_TIMEOUT,
+                headers={"Connection": "close"},
+            )
+            ok = _verify_proxy_response(
+                r, real_ip=real_ip, proxy_url=proxy_url
+            )
+        except Exception:
+            ok = False
 
-        if not ok:
+        if ok:
+            print(f"[{idx + 1}/{total}] ✅ Успешно рабочий узел")
+            return "ok"
+        else:
             err_tail = _read_stderr_tail(xray_err_path) or _read_stderr_tail(
                 hy2_err_path
             )
             extra = f" | log: {err_tail}" if err_tail else ""
             print(
-                f"[{idx + 1}/{total}] ❌ Провалена двойная проверка / Нестабильное соединение{extra}"
+                f"[{idx + 1}/{total}] ❌ Недоступен / Ошибка соединения{extra}"
             )
-            return "dead", 0.0
-
-        speed_mbps = _measure_proxy_speed_mbps(proxy_url)
-        if speed_mbps is None:
-            print(
-                f"[{idx + 1}/{total}] ❌ Низкая или нестабильная скорость (< {MIN_SPEED_MBPS:.2f} Мбит/с)"
-            )
-            return "dead", 0.0
-
-        print(
-            f"[{idx + 1}/{total}] ✅ Успешно рабочий узел | Средняя скорость: {speed_mbps:.2f} Мбит/с"
-        )
-        return "ok", speed_mbps
+            return "dead"
 
     except Exception as e:
         print(f"[{idx + 1}/{total}] ❌ Ошибка проверки: {e}")
-        return "error", 0.0
+        return "error"
     finally:
         for p in (xray_conf_path, hy2_yaml_path, xray_err_path, hy2_err_path):
             try:
@@ -1744,7 +1655,7 @@ def check_one_config(
 
 
 def check_configs(links: List[str]) -> List[str]:
-    """Проверяет список конфигов, отсеивает медленные/нестабильные и сортирует от быстрых к медленным."""
+    """Проверяет список конфигов с отсечением нерабочих и строгим прерыванием по лимиту 500."""
     if not CHECK_ENABLED:
         print("[i] Проверка отключена (CHECK_ENABLED=False)")
         return links
@@ -1780,10 +1691,10 @@ def check_configs(links: List[str]) -> List[str]:
         )
 
     print(
-        f"\n🚀 Запуск проверки {total} конфигураций (цель: {MAX_WORKING_LIMIT} рабочих, мин. скорость: {MIN_SPEED_MBPS} Мбит/с, тест: {SPEED_TEST_BYTES // 1_048_576} МБ x{SPEED_MEASURE_ATTEMPTS}) в {TH_MAX_WORKER} потоков...\n"
+        f"\n🚀 Запуск проверки {total} конфигураций (цель: {MAX_WORKING_LIMIT} рабочих) в {TH_MAX_WORKER} потоков...\n"
     )
 
-    working_with_speed: List[Tuple[str, float]] = []
+    working = []
     stop_event = threading.Event()
     now_ts = int(time.time())
 
@@ -1801,21 +1712,21 @@ def check_configs(links: List[str]) -> List[str]:
                 if stop_event.is_set():
                     break
                 try:
-                    status, speed_mbps = fut.result()
+                    status = fut.result()
                 except Exception as e:
                     print(f"[!] Ошибка future: {e}")
-                    status, speed_mbps = "error", 0.0
+                    status = "error"
 
                 cfg_hash = get_config_hash(link)
 
                 if status == "ok":
                     dead_cache.pop(cfg_hash, None)
-                    working_with_speed.append((link, speed_mbps))
+                    working.append(link)
                     print(
-                        f"🎯 Набрано рабочих конфигов: {len(working_with_speed)}/{MAX_WORKING_LIMIT}"
+                        f"🎯 Набрано рабочих конфигов: {len(working)}/{MAX_WORKING_LIMIT}"
                     )
 
-                    if len(working_with_speed) >= MAX_WORKING_LIMIT:
+                    if len(working) >= MAX_WORKING_LIMIT:
                         print(
                             f"\n🛑 Лимит в {MAX_WORKING_LIMIT} рабочих конфигов достигнут! Экстренно останавливаем проверку."
                         )
@@ -1835,19 +1746,13 @@ def check_configs(links: List[str]) -> List[str]:
     finally:
         save_dead_cache(dead_cache)
 
-    # Сортируем от самого быстрого к самому медленному
-    working_with_speed.sort(key=lambda item: item[1], reverse=True)
-    working = [item[0] for item in working_with_speed]
-
     blocked_total = sum(
         1
         for item in dead_cache.values()
         if item.get("fails", 0) >= DEAD_CACHE_MAX_FAILS
     )
-    top_speed = working_with_speed[0][1] if working_with_speed else 0.0
-    min_found_speed = working_with_speed[-1][1] if working_with_speed else 0.0
     print(
-        f"\n🎉 Проверка завершена! Рабочих конфигов: {len(working)} | Скорость: {top_speed:.2f} .. {min_found_speed:.2f} Мбит/с | Записей в черном списке: {blocked_total}"
+        f"\n🎉 Проверка завершена! Рабочих конфигов: {len(working)} | Записей в черном списке: {blocked_total}"
     )
     return working
 
@@ -1899,22 +1804,14 @@ def main():
         print(f"[!] Нет {SOURCES}", file=sys.stderr)
         return 1
 
-    raw_urls = [
+    urls = [
         l.strip()
         for l in SOURCES.read_text(encoding="utf-8").splitlines()
         if l.strip() and not l.lstrip().startswith("#")
     ]
-    if not raw_urls:
+    if not urls:
         print("[!] sources.txt пустой", file=sys.stderr)
         return 0
-
-    # Сначала проверяем приоритетный merged.txt, затем остальные источники из sources.txt
-    urls: List[str] = []
-    if PRIORITY_SOURCE_URL in raw_urls:
-        urls.append(PRIORITY_SOURCE_URL)
-    for u in raw_urls:
-        if u not in urls:
-            urls.append(u)
 
     changed, new_state, cached = check_sources_changed(urls, force=force)
     save_state(new_state)
