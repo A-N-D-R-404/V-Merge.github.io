@@ -5,9 +5,9 @@ V-Merge: объединённый скрипт сбора, проверки и �
 
 Поток:
 1. Читает источники из scripts/sources.txt (динамически).
-2. Скачивает и дедуплицирует конфиги.
+2. Скачивает, фильтрует под реалии РФ и дедуплицирует конфиги.
 3. Отсеивает ранее известные нерабочие конфиги (dead_cache.json).
-4. Проверяет работоспособность каждого конфига через Xray/Hysteria (с ограничением 500 рабочих).
+4. Проверяет работоспособность, задержку и выходной IP через Xray/Hysteria.
 5. Определяет страну для рабочих конфигов (ip-api.com).
 6. Переименовывает с флагами и сохраняет в output/merged.txt.
 7. Обновляет output/happ_link.txt через API Happ.
@@ -16,9 +16,7 @@ import base64
 import hashlib
 import ipaddress
 import json
-import logging
 import os
-import re
 import signal
 import socket
 import subprocess
@@ -31,15 +29,12 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
-from json import JSONEncoder
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
 import requests
 import yaml
-from requests import RequestException
-from retrying import retry
 
 # ============================================================
 # Пути
@@ -47,7 +42,7 @@ from retrying import retry
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ROOT / "scripts" / "sources.txt"
 GEO_CACHE = ROOT / "scripts" / "geo_cache.json"
-DEAD_CACHE = ROOT / "scripts" / "dead_cache.json"  # 🛑 Файл кэша нерабочих конфигов
+DEAD_CACHE = ROOT / "scripts" / "dead_cache.json"
 STATE_FILE = ROOT / "scripts" / "sources_state.json"
 CONF_PATH = ROOT / "scripts" / "config.json"
 OUT_PLAIN = ROOT / "output" / "merged.txt"
@@ -60,10 +55,10 @@ HY2_BIN = ROOT / "hy2" / "hysteria"
 XRAY_TMP_DIR = ROOT / "xray"
 HY2_TMP_DIR = ROOT / "hy2"
 
-UA = "Mozilla/5.0 (compatible; V-Merge-Bot/1.0)"
+UA = "Mozilla/5.0 (compatible; V-Merge-Bot/1.1)"
 
 # ============================================================
-# Настройки
+# Настройки (с упором на работу в РФ)
 # ============================================================
 GEO_ENABLED = True
 MAX_NEW = 200
@@ -72,14 +67,50 @@ RENAME_ENABLED = True
 FORCE_REBUILD = False
 
 CHECK_ENABLED = True
-TH_MAX_WORKER = 10  # 🚀 10 одновременных проверок
-MAX_WORKING_LIMIT = 500  # 🎯 Лимит рабочих конфигов
-CHECK_TIMEOUT = 18  # секунд на HTTP-запрос через прокси
-PROXY_TCP_TIMEOUT = 2.5  # секунд на TCP-подключение к локальному прокси
-XRAY_STARTUP_TIMEOUT = 8.0  # максимум секунд на открытие локального порта Xray
-DEAD_CACHE_MAX_FAILS = 3  # сколько раз подряд нода должна провалить проверку для попадания в кэш
-DEAD_CACHE_TTL_DAYS = 30  # срок жизни записей в dead_cache в днях
-CHECK_LOC = True  # определять страну для рабочих конфигов
+TH_MAX_WORKER = 10
+MAX_WORKING_LIMIT = 500
+CHECK_TIMEOUT = 12  # секунд на HTTP-запрос через прокси
+PROXY_TCP_TIMEOUT = 2.5
+XRAY_STARTUP_TIMEOUT = 8.0
+MAX_LATENCY_MS = 4500  # отсев слишком медленных узлов для РФ
+RU_FILTER_WEAK_CIPHERS = True  # отсев открытого VMess без TLS и слабых SS-шифров
+RU_DOUBLE_CHECK = True  # контрольный повторный запрос для отсева нестабильных нод
+DEAD_CACHE_MAX_FAILS = 3
+DEAD_CACHE_TTL_DAYS = 30
+CHECK_LOC = True
+
+WEAK_SS_METHODS = {
+    "none",
+    "table",
+    "rc4",
+    "rc4-md5",
+    "aes-128-cfb",
+    "aes-192-cfb",
+    "aes-256-cfb",
+    "aes-128-cfb8",
+    "aes-192-cfb8",
+    "aes-256-cfb8",
+    "aes-128-ofb",
+    "aes-192-ofb",
+    "aes-256-ofb",
+    "aes-128-ctr",
+    "des",
+    "bf-cfb",
+    "cast5-cfb",
+    "idea-cfb",
+    "seed-cfb",
+}
+
+BLOCK_PAGE_MARKERS = (
+    "eais.rkn.gov.ru",
+    "blocked by your isp",
+    "access denied",
+    "доступ ограничен",
+    "заблокирован",
+    "ресурс заблокирован",
+    "captcha",
+    "cf-challenge",
+)
 
 # 🌍 Расширенная карта флагов стран (ISO 3166-1 alpha-2)
 FLAGS = {
@@ -152,7 +183,7 @@ FLAGS = {
 }
 
 
-def flag(cc):
+def flag(cc: Optional[str]) -> str:
     if not cc:
         return "🏴"
     code = cc.upper()
@@ -161,6 +192,26 @@ def flag(cc):
     if len(code) == 2 and code.isalpha():
         return chr(ord(code[0]) + 127397) + chr(ord(code[1]) + 127397)
     return "🏴"
+
+
+def _is_private_or_reserved_ip(host: str) -> bool:
+    if not host:
+        return False
+    clean = host.strip("[]").lower()
+    if clean in {"localhost", "0.0.0.0", "::", "::1"}:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+        return (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
+    except ValueError:
+        return False
 
 
 # ============================================================
@@ -174,7 +225,9 @@ def get_config_hash(link: str) -> str:
     return hashlib.md5(base_link.encode("utf-8")).hexdigest()
 
 
-def _normalize_dead_entry(raw_entry: Any, now_ts: int) -> Optional[Dict[str, int]]:
+def _normalize_dead_entry(
+    raw_entry: Any, now_ts: int
+) -> Optional[Dict[str, int]]:
     if isinstance(raw_entry, dict):
         fails = int(raw_entry.get("fails", 0))
         last_check = int(raw_entry.get("last_check", now_ts))
@@ -253,17 +306,17 @@ def save_dead_cache(dead_map: Dict[str, Dict[str, int]]):
 
 
 # ============================================================
-# Часть 1: сбор источников
+# Часть 1: сбор источников и фильтрация под РФ
 # ============================================================
 
 
-def fetch(url, timeout=30):
+def fetch(url: str, timeout: int = 30) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", errors="ignore")
 
 
-def decode_subscription(text):
+def decode_subscription(text: str) -> str:
     text = text.strip()
     if not text:
         return ""
@@ -290,7 +343,7 @@ RE_IGARECK = re.compile(
 )
 
 
-def parse_source_updated_at(text):
+def parse_source_updated_at(text: str) -> Optional[str]:
     head = "\n".join(text.splitlines()[:15])
     m = RE_FI.search(head)
     if m:
@@ -316,7 +369,7 @@ def parse_source_updated_at(text):
     return None
 
 
-def load_state():
+def load_state() -> Dict[str, Any]:
     if not STATE_FILE.exists():
         return {}
     try:
@@ -325,7 +378,7 @@ def load_state():
         return {}
 
 
-def save_state(state):
+def save_state(state: Dict[str, Any]):
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(
         json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True),
@@ -333,14 +386,16 @@ def save_state(state):
     )
 
 
-def check_sources_changed(urls, force=False):
+def check_sources_changed(
+    urls: List[str], force: bool = False
+) -> Tuple[bool, Dict[str, Any], Dict[str, str]]:
     if force:
         print("[i] --force: пропускаю проверку источников")
         return True, load_state(), {}
     old = load_state()
     new_state = dict(old)
     changed = False
-    contents = {}
+    contents: Dict[str, str] = {}
     for url in urls:
         try:
             raw = fetch(url)
@@ -365,7 +420,7 @@ def check_sources_changed(urls, force=False):
     return changed, new_state, contents
 
 
-def parse_link(link):
+def parse_link(link: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     try:
         if link.startswith("vmess://"):
             b64 = link[len("vmess://") :]
@@ -394,7 +449,7 @@ def parse_link(link):
         return None, None, None
 
 
-def rename_link(link, tag):
+def rename_link(link: str, tag: str) -> str:
     if not RENAME_ENABLED:
         return link
     if link.startswith("vmess://"):
@@ -414,7 +469,7 @@ def rename_link(link, tag):
     return f"{base}#{urllib.parse.quote(tag)}"
 
 
-def load_geo():
+def load_geo() -> Dict[str, str]:
     if not GEO_CACHE.exists():
         return {}
     try:
@@ -428,7 +483,7 @@ def load_geo():
         return {}
 
 
-def save_geo(data):
+def save_geo(data: Dict[str, str]):
     GEO_CACHE.parent.mkdir(parents=True, exist_ok=True)
     GEO_CACHE.write_text(
         json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True),
@@ -436,7 +491,7 @@ def save_geo(data):
     )
 
 
-def resolve_ip(host):
+def resolve_ip(host: str) -> Optional[str]:
     try:
         ipaddress.ip_address(host)
         return host
@@ -447,7 +502,7 @@ def resolve_ip(host):
             return None
 
 
-def lookup_country_ip(ip):
+def lookup_country_ip(ip: str) -> str:
     url = f"http://ip-api.com/json/{ip}?fields=status,countryCode"
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
@@ -464,7 +519,7 @@ def lookup_country_ip(ip):
     return "XX"
 
 
-def update_geo_cache(hosts, geo):
+def update_geo_cache(hosts: List[str], geo: Dict[str, str]) -> Dict[str, str]:
     if not GEO_ENABLED:
         return geo
     missing, seen = [], set()
@@ -636,7 +691,7 @@ def _parse_query_params(query: str) -> Dict[str, str]:
     return params
 
 
-def _extract_host_port_from_uri(uri: str) -> tuple[str, int]:
+def _extract_host_port_from_uri(uri: str) -> Tuple[str, int]:
     """Извлекает address и port из URI с поддержкой IPv6 ([2001:db8::1]:443)."""
     parsed = urllib.parse.urlparse(uri)
     if parsed.hostname and parsed.port:
@@ -933,6 +988,98 @@ def parse_config_params(config: str) -> ConfigParams:
     raise ValueError(f"Неподдерживаемый протокол: {protocol}")
 
 
+def is_ru_viable_config(link: str) -> Tuple[bool, str]:
+    """
+    Быстрый предфильтр под условия фильтрации в РФ до запуска прокси-ядра.
+    Возвращает (is_ok, reason).
+    """
+    try:
+        params = parse_config_params(link)
+    except Exception as e:
+        return False, f"ошибка парсинга ({e})"
+
+    if not params.address or not (1 <= int(params.port) <= 65535):
+        return False, "некорректный адрес или порт"
+
+    if _is_private_or_reserved_ip(params.address):
+        return False, f"локальный/зарезервированный адрес ({params.address})"
+
+    if RU_FILTER_WEAK_CIPHERS:
+        if params.protocol == "vmess":
+            sec = (params.security or "").strip().lower()
+            if sec in ("", "none", "false", "0"):
+                return False, "VMess без TLS (часто режется DPI в РФ)"
+
+        if params.protocol == "ss":
+            method = (params.ss_method or "").strip().lower()
+            if method in WEAK_SS_METHODS or any(
+                w in method for w in ("cfb", "ofb", "rc4", "des")
+            ):
+                return False, f"слабый шифр Shadowsocks ({method})"
+
+        if params.protocol == "socks":
+            return False, "открытый SOCKS без шифрования"
+
+    if params.protocol == "vless":
+        sec = (params.security or "").strip().lower()
+        if sec == "reality" and not params.pbk:
+            return False, "VLESS Reality без publicKey (pbk)"
+
+    return True, "ok"
+
+
+def config_dedup_key(link: str) -> Tuple[Any, ...]:
+    """Ключ дедупликации с учётом параметров подключения, а не только host:port."""
+    try:
+        p = parse_config_params(link)
+        cred = p.id or p.ss_password or p.wg_public_key or p.wg_secret_key or ""
+        return (
+            p.protocol.lower(),
+            (p.address or "").strip().lower(),
+            int(p.port or 0),
+            cred.strip(),
+            (p.security or "").strip().lower(),
+            (p.sni or "").strip().lower(),
+            (p.host or "").strip().lower(),
+            (p.path or "").strip(),
+            (p.type or "tcp").strip().lower(),
+        )
+    except Exception:
+        t, h, port = parse_link(link)
+        if t and h:
+            return (t, h, port)
+        return ("__raw__", link.split("#", 1)[0].strip())
+
+
+def ru_priority_score(link: str) -> int:
+    """Приоритет конфига для РФ: выше число — раньше проверяется и попадает в выдачу."""
+    try:
+        p = parse_config_params(link)
+    except Exception:
+        return 0
+    sec = (p.security or "").lower()
+    net = (p.type or "tcp").lower()
+    score = 0
+    if p.protocol == "vless" and sec == "reality":
+        score += 100
+    elif p.protocol in ("hy2", "hysteria2"):
+        score += 85
+        if p.hy2_obfs:
+            score += 10
+    elif p.protocol == "vless" and sec == "tls":
+        score += 70
+    elif p.protocol == "trojan":
+        score += 65
+    elif p.protocol == "vmess" and sec == "tls":
+        score += 45
+    elif p.protocol == "ss":
+        score += 35
+
+    if net in ("xhttp", "httpupgrade", "grpc", "ws"):
+        score += 10
+    return score
+
+
 def build_xray_config(params: ConfigParams, local_port: int) -> str:
     with open(CONF_PATH, "r") as f:
         cfg = json.load(f)
@@ -992,7 +1139,11 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
                 "listen": LOCAL_HOST,
                 "port": LOCALDNSPORT,
                 "protocol": "dokodemo-door",
-                "settings": {"address": "8.8.8.8", "network": "tcp,udp", "port": 53},
+                "settings": {
+                    "address": "8.8.8.8",
+                    "network": "tcp,udp",
+                    "port": 53,
+                },
             }
         )
 
@@ -1360,7 +1511,9 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
     return json.dumps(config, indent=4)
 
 
-def start_xray(conf_path: Path, idx: int, err_log_path: Optional[Path] = None) -> subprocess.Popen:
+def start_xray(
+    conf_path: Path, idx: int, err_log_path: Optional[Path] = None
+) -> subprocess.Popen:
     if not XRAY_BIN.exists():
         raise FileNotFoundError(f"Xray не найден: {XRAY_BIN}")
     stderr_target = (
@@ -1379,7 +1532,9 @@ def start_xray(conf_path: Path, idx: int, err_log_path: Optional[Path] = None) -
     return proc
 
 
-def start_hy2(yaml_path: Path, idx: int, err_log_path: Optional[Path] = None) -> subprocess.Popen:
+def start_hy2(
+    yaml_path: Path, idx: int, err_log_path: Optional[Path] = None
+) -> subprocess.Popen:
     if not HY2_BIN.exists():
         raise FileNotFoundError(f"Hysteria не найден: {HY2_BIN}")
     stderr_target = (
@@ -1403,7 +1558,9 @@ def _read_stderr_tail(err_log_path: Optional[Path], max_chars: int = 300) -> str
     if not err_log_path or not err_log_path.exists():
         return ""
     try:
-        content = err_log_path.read_text(encoding="utf-8", errors="ignore").strip()
+        content = err_log_path.read_text(
+            encoding="utf-8", errors="ignore"
+        ).strip()
         if not content:
             return ""
         return content[-max_chars:].replace("\n", " | ")
@@ -1484,43 +1641,55 @@ def _verify_proxy_response(
     resp: requests.Response,
     real_ip: Optional[str] = None,
     proxy_url: Optional[str] = None,
+    elapsed_ms: float = 0.0,
 ) -> bool:
     """
-    Проверяет, что ответ валиден и не похож на прямой обход прокси.
-    Если real_ip неизвестен, делает дополнительный запрос к generate_204
-    через тот же прокси, чтобы подтвердить, что прокси реально работает.
+    Проверяет статус, задержку, отсутствие страниц блокировки/заглушек,
+    выходной IP и (при RU_DOUBLE_CHECK) повторный проход через прокси.
     """
     if resp.status_code not in (200, 204):
         return False
+
+    if MAX_LATENCY_MS > 0 and elapsed_ms > MAX_LATENCY_MS:
+        return False
+
     body = (resp.text or "").strip()
+    lower_body = body.lower()
+    if any(marker in lower_body for marker in BLOCK_PAGE_MARKERS):
+        return False
+
     if resp.status_code == 200 and not body:
         return False
+
     if body:
         try:
             data = resp.json()
             if isinstance(data, dict) and "ip" in data:
                 proxy_ip = str(data.get("ip", "")).strip()
-                if not proxy_ip:
+                if not proxy_ip or _is_private_or_reserved_ip(proxy_ip):
                     return False
                 if real_ip and proxy_ip == real_ip:
-                    # IP совпал с реальным — прокси не сработал
                     return False
                 if not real_ip:
-                    # Не можем сверить IP — делаем fallback-проверку через 204
-                    if proxy_url:
-                        try:
-                            test = requests.get(
-                                "http://cp.cloudflare.com/generate_204",
-                                proxies={"http": proxy_url, "https": proxy_url},
-                                timeout=8,
-                                headers={"Connection": "close"},
-                            )
-                            return test.status_code == 204
-                        except Exception:
-                            return False
                     return False
         except ValueError:
-            pass
+            # Не-JSON ответ: убедимся, что это не случайный HTML-редирект/заглушка
+            if "<html" in lower_body and "cloudflare" not in lower_body:
+                return False
+
+    if RU_DOUBLE_CHECK and proxy_url:
+        try:
+            r2 = requests.get(
+                "http://cp.cloudflare.com/generate_204",
+                proxies={"http": proxy_url, "https": proxy_url},
+                timeout=min(CHECK_TIMEOUT, 7),
+                headers={"Connection": "close"},
+            )
+            if r2.status_code != 204:
+                return False
+        except Exception:
+            return False
+
     return True
 
 
@@ -1531,7 +1700,7 @@ def check_one_config(
     Возвращает:
     - "ok": рабочий конфиг
     - "dead": нода недоступна / провалила сетевую проверку
-    - "error": ошибка парсинга или запуска локального процесса (не должна «залипать» в dead_cache)
+    - "error": ошибка парсинга или запуска локального процесса
     """
     print(f"[{idx + 1}/{total}] 🔍 Проверяется узел: {link[:50]}...")
 
@@ -1612,20 +1781,28 @@ def check_one_config(
             "https": proxy_url,
         }
         try:
+            t0 = time.monotonic()
             r = requests.get(
                 TEST_URL,
                 proxies=proxies,
                 timeout=CHECK_TIMEOUT,
                 headers={"Connection": "close"},
             )
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
             ok = _verify_proxy_response(
-                r, real_ip=real_ip, proxy_url=proxy_url
+                r,
+                real_ip=real_ip,
+                proxy_url=proxy_url,
+                elapsed_ms=elapsed_ms,
             )
         except Exception:
+            elapsed_ms = 0.0
             ok = False
 
         if ok:
-            print(f"[{idx + 1}/{total}] ✅ Успешно рабочий узел")
+            print(
+                f"[{idx + 1}/{total}] ✅ Рабочий узел ({elapsed_ms:.0f} ms)"
+            )
             return "ok"
         else:
             err_tail = _read_stderr_tail(xray_err_path) or _read_stderr_tail(
@@ -1633,7 +1810,7 @@ def check_one_config(
             )
             extra = f" | log: {err_tail}" if err_tail else ""
             print(
-                f"[{idx + 1}/{total}] ❌ Недоступен / Ошибка соединения{extra}"
+                f"[{idx + 1}/{total}] ❌ Недоступен / Ошибка проверки{extra}"
             )
             return "dead"
 
@@ -1641,7 +1818,12 @@ def check_one_config(
         print(f"[{idx + 1}/{total}] ❌ Ошибка проверки: {e}")
         return "error"
     finally:
-        for p in (xray_conf_path, hy2_yaml_path, xray_err_path, hy2_err_path):
+        for p in (
+            xray_conf_path,
+            hy2_yaml_path,
+            xray_err_path,
+            hy2_err_path,
+        ):
             try:
                 p.unlink()
             except Exception:
@@ -1664,7 +1846,6 @@ def check_configs(links: List[str]) -> List[str]:
     filtered_links = []
     skipped_count = 0
 
-    # 1. Отсеиваем конфиги, набравшие порог неудач в чёрном списке
     for link in links:
         cfg_hash = get_config_hash(link)
         fails = dead_cache.get(cfg_hash, {}).get("fails", 0)
@@ -1687,7 +1868,7 @@ def check_configs(links: List[str]) -> List[str]:
         print(f"[i] Внешний IP раннера для сверки прокси: {real_ip}")
     else:
         print(
-            "[!] Не удалось определить внешний IP раннера (при проверке IP будет использован fallback через generate_204)"
+            "[!] Не удалось определить внешний IP раннера (строгая проверка IP будет отклонять неподтверждённый выход)"
         )
 
     print(
@@ -1704,7 +1885,9 @@ def check_configs(links: List[str]) -> List[str]:
             for i, link in enumerate(filtered_links):
                 if stop_event.is_set():
                     break
-                fut = executor.submit(check_one_config, link, i, total, real_ip)
+                fut = executor.submit(
+                    check_one_config, link, i, total, real_ip
+                )
                 futures[fut] = link
 
             for fut in as_completed(futures):
@@ -1741,7 +1924,6 @@ def check_configs(links: List[str]) -> List[str]:
                         "last_check": now_ts,
                     }
                 else:
-                    # "error": ошибка парсинга/запуска — счётчик не увеличиваем
                     pass
     finally:
         save_dead_cache(dead_cache)
@@ -1762,7 +1944,7 @@ def check_configs(links: List[str]) -> List[str]:
 # ============================================================
 
 
-def encrypt_happ_link(raw_url):
+def encrypt_happ_link(raw_url: str) -> Optional[str]:
     api_url = "https://crypto.happ.su/api-v2.php"
     payload = json.dumps({"url": raw_url}).encode("utf-8")
     req = urllib.request.Request(
@@ -1797,7 +1979,7 @@ def encrypt_happ_link(raw_url):
 # ============================================================
 
 
-def main():
+def main() -> int:
     force = FORCE_REBUILD or ("--force" in sys.argv)
 
     if not SOURCES.exists():
@@ -1833,18 +2015,34 @@ def main():
 
     print(f"[=] Всего строк: {len(all_links)}")
 
-    # Дедупликация
+    # Предфильтр под условия РФ
+    viable_links = []
+    filtered_ru_out = 0
+    for link in all_links:
+        ok_ru, _ = is_ru_viable_config(link)
+        if ok_ru:
+            viable_links.append(link)
+        else:
+            filtered_ru_out += 1
+    all_links = viable_links
+    print(
+        f"[=] После RU-предфильтра: {len(all_links)} (отсеяно слабых/битых: {filtered_ru_out})"
+    )
+
+    # Дедупликация по параметрам подключения
     seen = set()
     unique_links = []
     for link in all_links:
-        t, h, p = parse_link(link)
-        key = (t, h, p) if (t and h) else ("__raw__", link, "")
+        key = config_dedup_key(link)
         if key in seen:
             continue
         seen.add(key)
         unique_links.append(link)
     all_links = unique_links
     print(f"[=] После дедупликации: {len(all_links)}")
+
+    # Сортируем по приоритету устойчивости к DPI в РФ
+    all_links.sort(key=ru_priority_score, reverse=True)
 
     # Проверка работоспособности
     if CHECK_ENABLED:
@@ -1859,6 +2057,7 @@ def main():
         current_time = datetime.now().strftime("%d.%m.%Y %H:%M")
         raw_url = "https://raw.githubusercontent.com/A-N-D-R-404/V-Merge.github.io/refs/heads/main/output/merged.txt"
         encrypted = encrypt_happ_link(raw_url) or raw_url
+        OUT_HAPP.parent.mkdir(parents=True, exist_ok=True)
         OUT_HAPP.write_text(
             json.dumps(
                 {
@@ -1883,7 +2082,7 @@ def main():
 
     # Переименование с флагами
     renamed = []
-    counter = {}
+    counter: Dict[str, int] = {}
     for link in all_links:
         _, h, _ = parse_link(link)
         cc = geo.get(h.lower(), "XX") if h else "XX"
@@ -1926,6 +2125,7 @@ def main():
         "updated_at": current_time,
         "config_count": len(renamed),
     }
+    OUT_HAPP.parent.mkdir(parents=True, exist_ok=True)
     OUT_HAPP.write_text(
         json.dumps(happ_data, ensure_ascii=False, indent=2), encoding="utf-8"
     )
