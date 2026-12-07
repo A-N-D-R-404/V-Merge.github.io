@@ -46,6 +46,9 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
 
+      - name: Run AI Filter Checker
+        run: python scripts/ai_checker.py --local
+
       - name: Commit & push
         run: |
           git config user.name "github-actions[bot]"
@@ -53,12 +56,15 @@ jobs:
 
           git add output/merged.txt \
                   output/merged.base64.txt \
+                  output/merged_ai.txt \
+                  output/merged_ai.base64.txt \
                   output/happ_link.txt \
+                  output/happ_link_ai.json \
                   scripts/geo_cache.json \
                   scripts/sources_state.json \
                   scripts/dead_cache.json
 
-          git diff --staged --quiet || git commit -m "auto: update configs + geo cache + state + dead cache + happ link [skip ci]"
+          git diff --staged --quiet || git commit -m "auto: update configs + AI configs + AI happ link [skip ci]"
           git push
 
       - name: Trigger Bot Broadcast
