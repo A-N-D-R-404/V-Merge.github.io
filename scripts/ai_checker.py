@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-V-Merge AI Checker: проверка конфигов на доступ к ИИ-сервисам.
+V-Merge AI Checker: проверка конфигов на доступ к ИИ-сервисам и генерация happ-ссылки.
 """
 import base64
 import json
@@ -34,8 +34,10 @@ SOURCE_MERGED_URL = (
 )
 LOCAL_MERGED_PATH = ROOT / "output" / "merged.txt"
 
+# Выходные файлы для ИИ
 OUT_AI_PLAIN = ROOT / "output" / "merged_ai.txt"
 OUT_AI_B64 = ROOT / "output" / "merged_ai.base64.txt"
+OUT_AI_HAPP = ROOT / "output" / "happ_link_ai.json" # <--- Новый файл
 
 XRAY_BIN = ROOT / "xray" / "xray"
 HY2_BIN = ROOT / "hy2" / "hysteria"
@@ -293,7 +295,6 @@ def parse_config_params(config: str) -> ConfigParams:
 
     raise ValueError(f"Неподдерживаемый протокол: {protocol}")
 
-
 # ============================================================
 # Генераторы конфигов Xray / Hysteria
 # ============================================================
@@ -533,7 +534,6 @@ def append_ai_badge_to_link(link: str, passed_labels: List[str]) -> str:
     new_tag = f"{old_tag} | {badge}" if old_tag else badge
     return f"{base}#{urllib.parse.quote(new_tag)}"
 
-
 def check_one_config_ai(link: str, idx: int, total: int) -> Optional[str]:
     params: Optional[ConfigParams] = None
     local_port = (idx % 50) + 60
@@ -597,6 +597,36 @@ def load_merged_links(use_local: bool = False) -> List[str]:
         except Exception: pass
     return [line.strip() for line in raw.splitlines() if "://" in line and not line.startswith("#")]
 
+# ============================================================
+# Happ API (Скопировано из merge.py)
+# ============================================================
+def encrypt_happ_link(raw_url):
+    api_url = "https://crypto.happ.su/api-v2.php"
+    payload = json.dumps({"url": raw_url}).encode("utf-8")
+    req = urllib.request.Request(
+        api_url,
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": UA_BROWSER},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            if response.status == 200:
+                data = json.loads(response.read().decode("utf-8"))
+                encrypted_link = data.get("encrypted_link")
+                if encrypted_link and encrypted_link.startswith("happ://crypt5/"):
+                    print("[✓] Ссылка Happ для ИИ успешно создана.")
+                    return encrypted_link
+                else:
+                    print(f"[!] API Happ вернул неожиданный ответ: {data}")
+                    return None
+            else:
+                print(f"[!] Ошибка API Happ: HTTP {response.status}")
+                return None
+    except Exception as e:
+        print(f"[!] Ошибка при запросе к API Happ: {e}")
+        return None
+
 def main() -> int:
     use_local = "--local" in sys.argv
     links = load_merged_links(use_local=use_local)
@@ -628,7 +658,32 @@ def main() -> int:
 
     OUT_AI_PLAIN.parent.mkdir(parents=True, exist_ok=True)
     OUT_AI_PLAIN.write_text(text, encoding="utf-8")
-    OUT_AI_B64.write_text(base64.b64encode(text.encode("utf-8")).decode("utf-8"), encoding="utf-8")
+    
+    b64_text = base64.b64encode(text.encode("utf-8")).decode("utf-8")
+    OUT_AI_B64.write_text(b64_text, encoding="utf-8")
+
+    # --- Генерация Happ Link для ИИ ---
+    print("[i] Запрос к API Happ для шифрования ИИ-ссылки...")
+    raw_ai_url = "https://raw.githubusercontent.com/A-N-D-R-404/V-Merge.github.io/refs/heads/main/output/merged_ai.txt"
+    encrypted_link = encrypt_happ_link(raw_ai_url)
+    if not encrypted_link:
+        encrypted_link = raw_ai_url
+
+    happ_data = {
+        "encrypted_link": encrypted_link,
+        "updated_at": current_time,
+        "config_count": len(ai_working_links)
+    }
+
+    OUT_AI_HAPP.write_text(
+        json.dumps(happ_data, indent=2, ensure_ascii=False),
+        encoding="utf-8"
+    )
+    
+    print(f"\n🎉 Рабочих ИИ: {len(ai_working_links)}")
+    print(f"[✓] Сохранено: {OUT_AI_PLAIN.name}")
+    print(f"[✓] Сохранено: {OUT_AI_B64.name}")
+    print(f"[✓] Сохранено: {OUT_AI_HAPP.name}")
     return 0
 
 if __name__ == "__main__":
