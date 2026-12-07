@@ -37,7 +37,7 @@ LOCAL_MERGED_PATH = ROOT / "output" / "merged.txt"
 # Выходные файлы для ИИ
 OUT_AI_PLAIN = ROOT / "output" / "merged_ai.txt"
 OUT_AI_B64 = ROOT / "output" / "merged_ai.base64.txt"
-OUT_AI_HAPP = ROOT / "output" / "happ_link_ai.json" # <--- Новый файл
+OUT_AI_HAPP = ROOT / "output" / "happ_link_ai.json"
 
 XRAY_BIN = ROOT / "xray" / "xray"
 HY2_BIN = ROOT / "hy2" / "hysteria"
@@ -63,6 +63,7 @@ AI_TARGETS = ("chatgpt", "gemini", "claude")
 
 APPEND_AI_TAG = True
 
+# Маркеры блокировок (включая русские)
 GEO_BLOCK_MARKERS = (
     "unsupported_country",
     "not available in your country",
@@ -71,7 +72,9 @@ GEO_BLOCK_MARKERS = (
     "you do not have access to chatgpt.com",
     "your account was flagged",
     "claude.ai is not available",
-    "unavailable in your region"
+    "unavailable in your region",
+    "эта страна не поддерживается",
+    "сервис недоступен в вашей стране"
 )
 
 # ============================================================
@@ -474,7 +477,7 @@ def _wait_for_port(host: str, port: int, timeout: float, proc: Optional[subproce
     return False
 
 # ============================================================
-# Проверки ИИ
+# Проверки ИИ (УЖЕСТОЧЕННЫЕ)
 # ============================================================
 def _has_geo_block(text: str, final_url: str = "") -> bool:
     combined = f"{final_url}\n{text}".lower()
@@ -493,20 +496,27 @@ def _test_gemini(proxies: Dict[str, str]) -> bool:
     headers = {"User-Agent": UA_BROWSER, "Accept": "text/html,*/*;q=0.8", "Connection": "close"}
     try:
         r = requests.get("https://gemini.google.com/app", proxies=proxies, headers=headers, timeout=AI_CHECK_TIMEOUT, allow_redirects=True)
-        final_url = (r.url or "").lower(); body = (r.text or "").lower()
-        if "gemini.google.com/faq" in final_url or "unsupported" in final_url: return False
-        if _has_geo_block(body, final_url): return False
+        final_url = (r.url or "").lower()
+        body = (r.text or "").lower()
+        if "gemini.google.com/faq" in final_url or "unsupported" in final_url: 
+            return False
+        if _has_geo_block(body, final_url): 
+            return False
         return r.status_code == 200 and ("gemini" in body or "bard" in body)
-    except Exception: return False
+    except Exception: 
+        return False
 
 def _test_claude(proxies: Dict[str, str]) -> bool:
     headers = {"User-Agent": UA_BROWSER, "Accept": "text/html,*/*;q=0.8", "Connection": "close"}
     try:
         r = requests.get("https://claude.ai/login", proxies=proxies, headers=headers, timeout=AI_CHECK_TIMEOUT, allow_redirects=True)
-        final_url = (r.url or "").lower(); body = (r.text or "").lower()
-        if _has_geo_block(body, final_url) or "unavailable in your region" in body: return False
+        final_url = (r.url or "").lower()
+        body = (r.text or "").lower()
+        if _has_geo_block(body, final_url) or "unavailable in your region" in body: 
+            return False
         return r.status_code in (200, 403) and "claude" in body
-    except Exception: return False
+    except Exception: 
+        return False
 
 AI_TEST_FUNCTIONS = {"chatgpt": ("GPT", _test_chatgpt), "gemini": ("Gemini", _test_gemini), "claude": ("Claude", _test_claude)}
 
@@ -514,8 +524,12 @@ AI_TEST_FUNCTIONS = {"chatgpt": ("GPT", _test_chatgpt), "gemini": ("Gemini", _te
 # Бейджи
 # ============================================================
 def append_ai_badge_to_link(link: str, passed_labels: List[str]) -> str:
-    if not APPEND_AI_TAG or not passed_labels: return link
-    badge = f"🤖 {'+'.join(passed_labels)}"
+    if not APPEND_AI_TAG or not passed_labels: 
+        return link
+    
+    # ИЗМЕНЕНО: объединение через ' | '
+    badge = f"🤖 {' | '.join(passed_labels)}"
+    
     badge_pattern = re.compile(r"\s*\|\s*🤖[^|#]*$")
 
     if link.startswith("vmess://"):
@@ -526,7 +540,8 @@ def append_ai_badge_to_link(link: str, passed_labels: List[str]) -> str:
             old_ps = badge_pattern.sub("", str(data.get("ps") or "").strip()).strip()
             data["ps"] = f"{old_ps} | {badge}" if old_ps else badge
             return "vmess://" + base64.b64encode(json.dumps(data, ensure_ascii=False).encode("utf-8")).decode()
-        except Exception: return link
+        except Exception: 
+            return link
 
     base, sep, raw_tag = link.partition("#")
     old_tag = urllib.parse.unquote(raw_tag).strip() if sep else ""
@@ -598,7 +613,7 @@ def load_merged_links(use_local: bool = False) -> List[str]:
     return [line.strip() for line in raw.splitlines() if "://" in line and not line.startswith("#")]
 
 # ============================================================
-# Happ API (Скопировано из merge.py)
+# Happ API
 # ============================================================
 def encrypt_happ_link(raw_url):
     api_url = "https://crypto.happ.su/api-v2.php"
