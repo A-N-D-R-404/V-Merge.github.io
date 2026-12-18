@@ -83,6 +83,13 @@ DEAD_CACHE_MAX_FAILS = 3
 DEAD_CACHE_TTL_DAYS = 30
 CHECK_LOC = True
 
+IP_CHECK_ENDPOINTS = (
+    ("https://api.ipify.org?format=json", "json"),
+    ("https://api.myip.com", "json"),
+    ("https://ifconfig.me/ip", "text"),
+    ("https://icanhazip.com", "text"),
+)
+
 WEAK_SS_METHODS = {
     "none",
     "table",
@@ -198,15 +205,15 @@ def flag(cc: Optional[str]) -> str:
     return "🏴"
 
 
-def _is_private_or_reserved_ip(host: str) -> bool:
-    if not host:
+def _is_valid_public_ip(ip_str: str) -> bool:
+    if not ip_str:
         return False
-    clean = host.strip("[]").lower()
+    clean = ip_str.strip("[]").lower()
     if clean in {"localhost", "0.0.0.0", "::", "::1"}:
-        return True
+        return False
     try:
         ip_obj = ipaddress.ip_address(clean)
-        return (
+        return not (
             ip_obj.is_private
             or ip_obj.is_loopback
             or ip_obj.is_link_local
@@ -216,6 +223,12 @@ def _is_private_or_reserved_ip(host: str) -> bool:
         )
     except ValueError:
         return False
+
+
+def _is_private_or_reserved_ip(host: str) -> bool:
+    if not host:
+        return False
+    return not _is_valid_public_ip(host)
 
 
 # ============================================================
@@ -648,22 +661,35 @@ except Exception as e:
     CHECK_ENABLED = False
 
 
+def _extract_ip_from_response(resp: requests.Response, fmt: str) -> Optional[str]:
+    if resp.status_code != 200:
+        return None
+    raw = (resp.text or "").strip()
+    if not raw or any(m in raw.lower() for m in BLOCK_PAGE_MARKERS):
+        return None
+    if fmt == "json":
+        try:
+            data = resp.json()
+            if isinstance(data, dict):
+                ip = str(data.get("ip", "")).strip()
+                return ip if _is_valid_public_ip(ip) else None
+        except ValueError:
+            return None
+    else:
+        first_line = raw.splitlines()[0].strip()
+        return first_line if _is_valid_public_ip(first_line) else None
+    return None
+
+
 def _get_real_ip() -> Optional[str]:
     """Получает внешний IP раннера (без прокси) для сверки выхода через ноду."""
-    endpoints = [
-        ("https://api.ipify.org?format=json", lambda r: r.json().get("ip", "")),
-        ("https://ifconfig.me/ip", lambda r: r.text.strip()),
-        ("https://icanhazip.com", lambda r: r.text.strip()),
-        ("https://api.myip.com", lambda r: r.json().get("ip", "")),
-    ]
-    for url, extractor in endpoints:
+    for url, fmt in IP_CHECK_ENDPOINTS:
         for _ in range(2):
             try:
-                r = requests.get(url, timeout=6)
-                if r.status_code == 200:
-                    ip = str(extractor(r)).strip()
-                    if ip and (ip.count(".") == 3 or ":" in ip):
-                        return ip
+                r = requests.get(url, timeout=6, headers={"Connection": "close"})
+                ip = _extract_ip_from_response(r, fmt)
+                if ip:
+                    return ip
             except Exception:
                 time.sleep(0.2)
     return None
@@ -1723,6 +1749,29 @@ def _get_http_session() -> requests.Session:
     return sess
 
 
+def _fetch_proxy_exit_ip(
+    sess: requests.Session, proxies: Dict[str, str], real_ip: Optional[str]
+) -> Optional[str]:
+    """Обязательно подтверждает выходной IP через прокси (не совпадающий с real_ip)."""
+    for url, fmt in IP_CHECK_ENDPOINTS:
+        try:
+            r = sess.get(
+                url,
+                proxies=proxies,
+                timeout=min(CHECK_TIMEOUT, 6),
+                headers={"Connection": "close"},
+            )
+            ip = _extract_ip_from_response(r, fmt)
+            if not ip:
+                continue
+            if real_ip and ip == real_ip:
+                return None
+            return ip
+        except Exception:
+            continue
+    return None
+
+
 def _verify_proxy_response(
     resp: requests.Response,
     real_ip: Optional[str] = None,
@@ -1731,7 +1780,7 @@ def _verify_proxy_response(
 ) -> bool:
     """
     Проверяет статус, задержку, отсутствие страниц блокировки/заглушек,
-    выходной IP и (при RU_DOUBLE_CHECK) повторный проход через прокси.
+    реальный выходной IP через прокси и (при RU_DOUBLE_CHECK) повторный проход.
     """
     if resp.status_code not in (200, 204):
         return False
@@ -1747,27 +1796,24 @@ def _verify_proxy_response(
     if resp.status_code == 200 and not body:
         return False
 
-    if body:
-        try:
-            data = resp.json()
-            if isinstance(data, dict) and "ip" in data:
-                proxy_ip = str(data.get("ip", "")).strip()
-                if not proxy_ip or _is_private_or_reserved_ip(proxy_ip):
-                    return False
-                if real_ip and proxy_ip == real_ip:
-                    return False
-                if not real_ip:
-                    return False
-        except ValueError:
-            if "<html" in lower_body and "cloudflare" not in lower_body:
-                return False
+    if "<html" in lower_body and "cloudflare" not in lower_body:
+        return False
 
-    if RU_DOUBLE_CHECK and proxy_url:
+    if not proxy_url:
+        return False
+
+    proxies = {"http": proxy_url, "https": proxy_url}
+    sess = _get_http_session()
+
+    proxy_ip = _fetch_proxy_exit_ip(sess, proxies, real_ip)
+    if not proxy_ip:
+        return False
+
+    if RU_DOUBLE_CHECK:
         try:
-            sess = _get_http_session()
             r2 = sess.get(
                 "http://cp.cloudflare.com/generate_204",
-                proxies={"http": proxy_url, "https": proxy_url},
+                proxies=proxies,
                 timeout=DOUBLE_CHECK_TIMEOUT,
                 headers={"Connection": "close"},
             )
