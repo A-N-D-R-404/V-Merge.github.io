@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-V-Merge: объединённый скрипт сбора, проверки и публикации VPN-конфигов.
-Заменяет merge.py + cl.py. Не создаёт новых файлов в репозитории.
-
-Поток:
-1. Читает источники из scripts/sources.txt (динамически).
-2. Скачивает, фильтрует под реалии РФ и дедуплицирует конфиги.
-3. Отсеивает ранее известные нерабочие конфиги (dead_cache.json) с бэкоффом.
-4. Проверяет работоспособность, задержку, HTTPS и выходной IP через Xray/Hysteria.
-5. Определяет страну для рабочих конфигов (ip-api.com).
-6. Переименовывает с флагами и сохраняет в output/merged.txt.
-7. Обновляет output/happ_link.txt через API Happ.
+V-Merge (режим проверки как в v2rayNG):
+1. Читает источники из scripts/sources.txt.
+2. Скачивает и декодирует конфиги (поддерживаются vless, vmess, trojan, ss, hy2/hysteria2, socks, wireguard).
+3. Удаляет дубликаты по параметрам подключения.
+4. Проверяет каждый конфиг как в v2rayNG: запускает Xray/Hysteria и делает
+   реальный запрос на URL проверки (по умолчанию https://www.gstatic.com/generate_204),
+   замеряет пинг (real delay) в миллисекундах.
+5. Сортирует рабочие конфиги по пингу (от самого быстрого к медленному).
+6. Определяет страну по IP адресу (ip-api.com); если не удалось определить — пишет «Неизвестно».
+7. Переименовывает с флагом, названием страны, нумерацией и пингом.
+8. Сохраняет output/merged.txt, output/merged.base64.txt и обновляет output/happ_link.txt.
 """
 import base64
 import hashlib
@@ -45,23 +45,22 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ROOT / "scripts" / "sources.txt"
 GEO_CACHE = ROOT / "scripts" / "geo_cache.json"
-DEAD_CACHE = ROOT / "scripts" / "dead_cache.json"
 STATE_FILE = ROOT / "scripts" / "sources_state.json"
 CONF_PATH = ROOT / "scripts" / "config.json"
 OUT_PLAIN = ROOT / "output" / "merged.txt"
 OUT_B64 = ROOT / "output" / "merged.base64.txt"
 OUT_HAPP = ROOT / "output" / "happ_link.txt"
 
-# Бинарники и временные файлы — в корне
+# Бинарники и временные файлы
 XRAY_BIN = ROOT / "xray" / "xray"
 HY2_BIN = ROOT / "hy2" / "hysteria"
 XRAY_TMP_DIR = ROOT / "xray"
 HY2_TMP_DIR = ROOT / "hy2"
 
-UA = "Mozilla/5.0 (compatible; V-Merge-Bot/1.2)"
+UA = "Mozilla/5.0 (compatible; V-Merge-Bot/2.0-v2rayNG)"
 
 # ============================================================
-# Настройки (с упором на работу в РФ)
+# Настройки (как в v2rayNG: real delay test)
 # ============================================================
 GEO_ENABLED = True
 MAX_NEW = 200
@@ -72,63 +71,12 @@ FORCE_REBUILD = False
 CHECK_ENABLED = True
 TH_MAX_WORKER = 10
 MAX_WORKING_LIMIT = 500
-CHECK_TIMEOUT = 12  # секунд на HTTP-запрос через прокси
+CHECK_TIMEOUT = 10  # секунд на real delay запрос
 PROXY_TCP_TIMEOUT = 2.5
 XRAY_STARTUP_TIMEOUT = 8.0
-MAX_LATENCY_MS = 4500  # отсев слишком медленных узлов для РФ
-RU_FILTER_WEAK_CIPHERS = True  # отсев открытого VMess без TLS и слабых SS-шифров
-RU_DOUBLE_CHECK = True  # контрольный HTTPS-запрос для отсева сломанных нод
-RU_DOUBLE_CHECK_MIN_MS = 1500  # повторный запрос для пограничных по latency узлов
-DEAD_CACHE_MAX_FAILS = 3
-DEAD_CACHE_TTL_DAYS = 30
-DEAD_BACKOFF_DAYS = (1, 3, 7, 14)  # экспоненциальный бэкофф между повторами
-CHECK_LOC = True
+DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
 
-WEAK_SS_METHODS = {
-    "none",
-    "table",
-    "rc4",
-    "rc4-md5",
-    "aes-128-cfb",
-    "aes-192-cfb",
-    "aes-256-cfb",
-    "aes-128-cfb8",
-    "aes-192-cfb8",
-    "aes-256-cfb8",
-    "aes-128-ofb",
-    "aes-192-ofb",
-    "aes-256-ofb",
-    "aes-128-ctr",
-    "des",
-    "bf-cfb",
-    "cast5-cfb",
-    "idea-cfb",
-    "seed-cfb",
-}
-
-DUMMY_CREDS = {
-    "00000000-0000-0000-0000-000000000000",
-    "11111111-1111-1111-1111-111111111111",
-    "demo",
-    "test",
-    "example",
-    "changeme",
-    "password",
-    "123456",
-}
-
-BLOCK_PAGE_MARKERS = (
-    "eais.rkn.gov.ru",
-    "blocked by your isp",
-    "access denied",
-    "доступ ограничен",
-    "заблокирован",
-    "ресурс заблокирован",
-    "captcha",
-    "cf-challenge",
-)
-
-# 🌍 Расширенная карта флагов стран (ISO 3166-1 alpha-2)
+# Расширенная карта флагов стран (ISO 3166-1 alpha-2)
 FLAGS = {
     "RU": "🇷🇺", "US": "🇺🇸", "DE": "🇩🇪", "NL": "🇳🇱", "FR": "🇫🇷",
     "GB": "🇬🇧", "FI": "🇫🇮", "SE": "🇸🇪", "TR": "🇹🇷", "JP": "🇯🇵",
@@ -146,12 +94,29 @@ FLAGS = {
     "IS": "🇮🇸",
 }
 
-RE_BASE64URL = re.compile(r"^[A-Za-z0-9_-]+=*$")
-RE_HEX = re.compile(r"^[0-9a-fA-F]*$")
+COUNTRY_NAMES_RU = {
+    "RU": "Россия", "US": "США", "DE": "Германия", "NL": "Нидерланды",
+    "FR": "Франция", "GB": "Великобритания", "FI": "Финляндия", "SE": "Швеция",
+    "TR": "Турция", "JP": "Япония", "KR": "Южная Корея", "SG": "Сингапур",
+    "CA": "Канада", "PL": "Польша", "UA": "Украина", "KZ": "Казахстан",
+    "CN": "Китай", "HK": "Гонконг", "IN": "Индия", "BR": "Бразилия",
+    "IR": "Иран", "AE": "ОАЭ", "IT": "Италия", "ES": "Испания",
+    "CH": "Швейцария", "AT": "Австрия", "CZ": "Чехия", "RO": "Румыния",
+    "MD": "Молдова", "LV": "Латвия", "LT": "Литва", "EE": "Эстония",
+    "AM": "Армения", "GE": "Грузия", "AZ": "Азербайджан", "IL": "Израиль",
+    "AU": "Австралия", "NZ": "Новая Зеландия", "MX": "Мексика", "AR": "Аргентина",
+    "BG": "Болгария", "RS": "Сербия", "HR": "Хорватия", "SK": "Словакия",
+    "SI": "Словения", "TH": "Таиланд", "VN": "Вьетнам", "MY": "Малайзия",
+    "ID": "Индонезия", "PH": "Филиппины", "NO": "Норвегия", "DK": "Дания",
+    "BE": "Бельгия", "IE": "Ирландия", "PT": "Португалия", "GR": "Греция",
+    "HU": "Венгрия", "AL": "Албания", "IM": "Остров Мэн", "UZ": "Узбекистан",
+    "KG": "Кыргызстан", "TW": "Тайвань", "CY": "Кипр", "LU": "Люксембург",
+    "MT": "Мальта", "IS": "Исландия",
+}
 
 
 def flag(cc: Optional[str]) -> str:
-    if not cc:
+    if not cc or cc.upper() == "XX":
         return "🏴"
     code = cc.upper()
     if code in FLAGS:
@@ -161,154 +126,17 @@ def flag(cc: Optional[str]) -> str:
     return "🏴"
 
 
-def _is_private_or_reserved_ip(host: str) -> bool:
-    if not host:
-        return False
-    clean = host.strip("[]").lower()
-    if clean in {"localhost", "0.0.0.0", "::", "::1"}:
-        return True
-    try:
-        ip_obj = ipaddress.ip_address(clean)
-        return (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-        )
-    except ValueError:
-        return False
-
-
-def _is_valid_reality_pbk(pbk: str) -> bool:
-    if not pbk:
-        return False
-    s = pbk.strip()
-    return 32 <= len(s) <= 64 and bool(RE_BASE64URL.match(s))
-
-
-def _is_valid_reality_sid(sid: str) -> bool:
-    if not sid:
-        return True  # shortId может быть пустым
-    s = sid.strip()
-    return len(s) <= 16 and len(s) % 2 == 0 and bool(RE_HEX.match(s))
+def country_display(cc: Optional[str], fallback_name: Optional[str] = None) -> str:
+    """Возвращает '🇩🇪 Германия' или 'Неизвестно', если страна не определена."""
+    if not cc or cc.upper() == "XX":
+        return "Неизвестно"
+    code = cc.upper()
+    name = COUNTRY_NAMES_RU.get(code) or (fallback_name.strip() if fallback_name else "") or code
+    return f"{flag(code)} {name}"
 
 
 # ============================================================
-# Управление кэшем нерабочих конфигов (с бэкоффом и причиной)
-# ============================================================
-
-
-def get_config_hash(link: str) -> str:
-    """Генерирует чистый идентификатор конфига без тегов для кэша."""
-    base_link = link.split("#", 1)[0].strip()
-    return hashlib.md5(base_link.encode("utf-8")).hexdigest()
-
-
-def _calc_next_retry(now_ts: int, fails: int) -> int:
-    if fails < DEAD_CACHE_MAX_FAILS:
-        return now_ts
-    step = min(fails - DEAD_CACHE_MAX_FAILS, len(DEAD_BACKOFF_DAYS) - 1)
-    return now_ts + DEAD_BACKOFF_DAYS[step] * 86400
-
-
-def _normalize_dead_entry(
-    raw_entry: Any, now_ts: int
-) -> Optional[Dict[str, Any]]:
-    if isinstance(raw_entry, dict):
-        fails = int(raw_entry.get("fails", 0))
-        last_check = int(raw_entry.get("last_check", now_ts))
-        next_retry_at = int(
-            raw_entry.get("next_retry_at", _calc_next_retry(last_check, fails))
-        )
-        reason = str(raw_entry.get("reason", "unknown"))
-    elif isinstance(raw_entry, (int, float)):
-        fails = int(raw_entry)
-        last_check = now_ts
-        next_retry_at = _calc_next_retry(last_check, fails)
-        reason = "legacy"
-    else:
-        return None
-    if fails <= 0:
-        return None
-    return {
-        "fails": fails,
-        "last_check": last_check,
-        "next_retry_at": next_retry_at,
-        "reason": reason,
-    }
-
-
-def load_dead_cache() -> Dict[str, Dict[str, Any]]:
-    """Загружает кэш неудач и чистит просроченные записи."""
-    if not DEAD_CACHE.exists():
-        return {}
-    now_ts = int(time.time())
-    ttl_seconds = DEAD_CACHE_TTL_DAYS * 86400
-    try:
-        data = json.loads(DEAD_CACHE.read_text(encoding="utf-8"))
-        result: Dict[str, Dict[str, Any]] = {}
-        removed_expired = 0
-
-        if isinstance(data, dict):
-            for k, v in data.items():
-                entry = _normalize_dead_entry(v, now_ts)
-                if not entry:
-                    continue
-                if now_ts - entry["last_check"] > ttl_seconds:
-                    removed_expired += 1
-                    continue
-                result[str(k)] = entry
-        elif isinstance(data, list):
-            for h in data:
-                result[str(h)] = {
-                    "fails": DEAD_CACHE_MAX_FAILS,
-                    "last_check": now_ts,
-                    "next_retry_at": _calc_next_retry(now_ts, DEAD_CACHE_MAX_FAILS),
-                    "reason": "legacy",
-                }
-
-        if removed_expired > 0:
-            print(
-                f"[i] Удалено устаревших записей из {DEAD_CACHE.name} (> {DEAD_CACHE_TTL_DAYS} дн.): {removed_expired}"
-            )
-        return result
-    except Exception as e:
-        print(f"[!] Ошибка чтения dead_cache.json: {e}", file=sys.stderr)
-        return {}
-
-
-def save_dead_cache(dead_map: Dict[str, Dict[str, Any]]):
-    """Гарантированно создает папку и сохраняет счётчик нерабочих конфигов."""
-    try:
-        DEAD_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        now_ts = int(time.time())
-        cleaned: Dict[str, Dict[str, Any]] = {}
-        for k, v in dead_map.items():
-            entry = _normalize_dead_entry(v, now_ts)
-            if entry:
-                cleaned[str(k)] = entry
-
-        DEAD_CACHE.write_text(
-            json.dumps(cleaned, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-        blocked_count = sum(
-            1
-            for item in cleaned.values()
-            if item.get("fails", 0) >= DEAD_CACHE_MAX_FAILS
-            and item.get("next_retry_at", 0) > now_ts
-        )
-        print(
-            f"[✓] Кэш неудач сохранен в {DEAD_CACHE.name} ({len(cleaned)} записей, на паузе: {blocked_count})"
-        )
-    except Exception as e:
-        print(f"[!] Ошибка сохранения {DEAD_CACHE.name}: {e}", file=sys.stderr)
-
-
-# ============================================================
-# Часть 1: сбор источников и фильтрация под РФ
+# Часть 1: сбор источников
 # ============================================================
 
 
@@ -471,21 +299,33 @@ def rename_link(link: str, tag: str) -> str:
     return f"{base}#{urllib.parse.quote(tag)}"
 
 
-def load_geo() -> Dict[str, str]:
+# ============================================================
+# Геолокация по IP (если не удалось — "Неизвестно")
+# ============================================================
+
+
+def load_geo() -> Dict[str, Any]:
     if not GEO_CACHE.exists():
         return {}
     try:
         data = json.loads(GEO_CACHE.read_text(encoding="utf-8"))
-        return {
-            str(k).strip().lower(): str(v).strip().upper()
-            for k, v in data.items()
-        }
+        normalized: Dict[str, Any] = {}
+        for k, v in data.items():
+            kl = str(k).strip().lower()
+            if isinstance(v, dict):
+                cc = str(v.get("cc", "XX")).strip().upper()
+                name = str(v.get("name", "")).strip()
+                normalized[kl] = {"cc": cc, "name": name}
+            else:
+                cc = str(v).strip().upper()
+                normalized[kl] = {"cc": cc, "name": COUNTRY_NAMES_RU.get(cc, "")}
+        return normalized
     except Exception as e:
         print(f"[!] Ошибка чтения geo_cache.json: {e}", file=sys.stderr)
         return {}
 
 
-def save_geo(data: Dict[str, str]):
+def save_geo(data: Dict[str, Any]):
     GEO_CACHE.parent.mkdir(parents=True, exist_ok=True)
     GEO_CACHE.write_text(
         json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True),
@@ -494,34 +334,38 @@ def save_geo(data: Dict[str, str]):
 
 
 def resolve_ip(host: str) -> Optional[str]:
+    clean = host.strip("[]")
     try:
-        ipaddress.ip_address(host)
-        return host
+        ipaddress.ip_address(clean)
+        return clean
     except ValueError:
         try:
-            return socket.gethostbyname(host)
+            return socket.gethostbyname(clean)
         except Exception:
             return None
 
 
-def lookup_country_ip(ip: str) -> str:
-    url = f"http://ip-api.com/json/{ip}?fields=status,countryCode"
+def lookup_country_ip(ip: str) -> Tuple[str, str]:
+    """Возвращает (countryCode, countryName). При неудаче — ('XX', '')."""
+    url = f"http://ip-api.com/json/{ip}?fields=status,countryCode,country&lang=ru"
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.loads(r.read().decode())
+            data = json.loads(r.read().decode("utf-8", errors="ignore"))
             if data.get("status") == "success":
-                return (data.get("countryCode") or "XX").upper()
+                cc = (data.get("countryCode") or "XX").upper()
+                name = str(data.get("country") or "").strip()
+                return cc, name
     except urllib.error.HTTPError as e:
         if e.code == 429:
             print("[!] 429 Too Many Requests — пауза 60 сек")
             time.sleep(60)
     except Exception as e:
         print(f"  [!] ip-api: {e}")
-    return "XX"
+    return "XX", ""
 
 
-def update_geo_cache(hosts: List[str], geo: Dict[str, str]) -> Dict[str, str]:
+def update_geo_cache(hosts: List[str], geo: Dict[str, Any]) -> Dict[str, Any]:
     if not GEO_ENABLED:
         return geo
     missing, seen = [], set()
@@ -529,74 +373,49 @@ def update_geo_cache(hosts: List[str], geo: Dict[str, str]) -> Dict[str, str]:
         hl = h.strip().lower()
         if not hl or hl == "-" or hl in seen:
             continue
-        if hl in geo and geo[hl] != "XX":
+        entry = geo.get(hl)
+        if entry and entry.get("cc", "XX") != "XX":
             continue
         seen.add(hl)
         missing.append(hl)
-    print(f"[=] Хостов к обработке (новые + XX): {len(missing)}")
+    print(f"[=] Хостов к определению страны: {len(missing)}")
     if not missing:
         return geo
     to_process = missing[:MAX_NEW]
     print(f"[=] Обрабатываю {len(to_process)} (лимит {MAX_NEW})")
     added = 0
-    improved = 0
     for i, host in enumerate(to_process, 1):
-        was = geo.get(host, "")
         ip = resolve_ip(host)
-        if not ip or _is_private_or_reserved_ip(ip):
-            geo[host] = "XX"
-            print(f"  [{i}/{len(to_process)}] {host} — не резолвится/приватный (XX)")
+        if not ip:
+            geo[host] = {"cc": "XX", "name": ""}
+            print(f"  [{i}/{len(to_process)}] {host} — не резолвится → Неизвестно")
             continue
-        cc = lookup_country_ip(ip)
-        geo[host] = cc
+        cc, name = lookup_country_ip(ip)
+        geo[host] = {"cc": cc, "name": name}
         if cc != "XX":
             added += 1
-            if was == "XX":
-                improved += 1
-        print(f"  [{i}/{len(to_process)}] {host} → {ip} → {cc}")
+        label = country_display(cc, name)
+        print(f"  [{i}/{len(to_process)}] {host} → {ip} → {label}")
         time.sleep(DELAY_BETWEEN)
     remaining = len(missing) - len(to_process)
     if remaining > 0:
         print(f"[i] Осталось на следующий прогон: {remaining}")
-    print(f"[=] Определено стран: {added} (исправлено XX→страна: {improved})")
+    print(f"[=] Определено стран: {added}")
     return geo
 
 
 # ============================================================
-# Часть 2: проверка конфигов через Xray/Hysteria
+# Часть 2: проверка конфигов как в v2rayNG (real delay)
 # ============================================================
 
 try:
     with open(CONF_PATH, "r") as f:
         _cfg = json.load(f)
-        TEST_URL = _cfg["core"]["test_url"]
+        TEST_URL = _cfg.get("core", {}).get("test_url") or DEFAULT_TEST_URL
 except Exception as e:
-    print(
-        f"[!] Не удалось загрузить {CONF_PATH}: {e}. Проверка будет отключена."
-    )
-    TEST_URL = None
+    print(f"[!] Не удалось загрузить {CONF_PATH}: {e}. Использую {DEFAULT_TEST_URL}")
+    TEST_URL = DEFAULT_TEST_URL
     CHECK_ENABLED = False
-
-
-def _get_real_ip() -> Optional[str]:
-    """Получает внешний IP раннера (без прокси) для сверки выхода через ноду."""
-    endpoints = [
-        ("https://api.ipify.org?format=json", lambda r: r.json().get("ip", "")),
-        ("https://ifconfig.me/ip", lambda r: r.text.strip()),
-        ("https://icanhazip.com", lambda r: r.text.strip()),
-        ("https://api.myip.com", lambda r: r.json().get("ip", "")),
-    ]
-    for url, extractor in endpoints:
-        for _ in range(2):
-            try:
-                r = requests.get(url, timeout=8)
-                if r.status_code == 200:
-                    ip = str(extractor(r)).strip()
-                    if ip and (ip.count(".") == 3 or ":" in ip):
-                        return ip
-            except Exception:
-                time.sleep(0.3)
-    return None
 
 
 class ProcessManager:
@@ -620,7 +439,7 @@ class ProcessManager:
         try:
             if psutil.pid_exists(pid_to_stop):
                 os.kill(pid_to_stop, signal.SIGTERM)
-                time.sleep(0.5)
+                time.sleep(0.3)
                 if psutil.pid_exists(pid_to_stop):
                     os.kill(pid_to_stop, signal.SIGKILL)
         except (ProcessLookupError, psutil.NoSuchProcess):
@@ -724,14 +543,8 @@ def parse_config_params(config: str) -> ConfigParams:
         (
             p
             for p in [
-                "vless",
-                "vmess",
-                "trojan",
-                "hy2",
-                "hysteria2",
-                "ss",
-                "socks",
-                "wireguard",
+                "vless", "vmess", "trojan", "hy2", "hysteria2",
+                "ss", "socks", "wireguard",
             ]
             if main_config.startswith(p + "://")
         ),
@@ -761,31 +574,16 @@ def parse_config_params(config: str) -> ConfigParams:
             prefix = main_config.split("@", 1)[0]
             secret_key = prefix.split("://", 1)[1] if "://" in prefix else prefix
         common.update(
-            {
-                "wg_secret_key": secret_key,
-                "address": addr,
-                "port": port,
-            }
+            {"wg_secret_key": secret_key, "address": addr, "port": port}
         )
     elif protocol in ("hy2", "hysteria2"):
         pwd = ""
         if "@" in main_config:
             prefix = main_config.split("@", 1)[0]
             pwd = prefix.split("://", 1)[1] if "://" in prefix else prefix
-        common.update(
-            {
-                "ss_password": pwd,
-                "address": addr,
-                "port": port,
-            }
-        )
+        common.update({"ss_password": pwd, "address": addr, "port": port})
     else:
-        common.update(
-            {
-                "address": addr,
-                "port": port,
-            }
-        )
+        common.update({"address": addr, "port": port})
 
     if protocol == "vless":
         query = main_config.split("?", 1)[1] if "?" in main_config else ""
@@ -974,67 +772,8 @@ def parse_config_params(config: str) -> ConfigParams:
     raise ValueError(f"Неподдерживаемый протокол: {protocol}")
 
 
-def is_ru_viable_config(link: str) -> Tuple[bool, str]:
-    """
-    Расширенный предфильтр до запуска прокси-ядра.
-    Возвращает (is_ok, reason).
-    """
-    try:
-        params = parse_config_params(link)
-    except Exception as e:
-        return False, f"ошибка парсинга ({e})"
-
-    if not params.address or not (1 <= int(params.port) <= 65535):
-        return False, "некорректный адрес или порт"
-
-    if _is_private_or_reserved_ip(params.address):
-        return False, f"локальный/зарезервированный адрес ({params.address})"
-
-    cred = (params.id or params.ss_password or "").strip().lower()
-    if params.protocol in ("vless", "vmess", "trojan", "ss") and (
-        not cred or cred in DUMMY_CREDS
-    ):
-        return False, "пустой или шаблонный UUID/пароль"
-
-    if RU_FILTER_WEAK_CIPHERS:
-        if params.protocol == "vmess":
-            sec = (params.security or "").strip().lower()
-            if sec in ("", "none", "false", "0"):
-                return False, "VMess без TLS (часто режется DPI в РФ)"
-
-        if params.protocol == "ss":
-            method = (params.ss_method or "").strip().lower()
-            if method in WEAK_SS_METHODS or any(
-                w in method for w in ("cfb", "ofb", "rc4", "des")
-            ):
-                return False, f"слабый шифр Shadowsocks ({method})"
-
-        if params.protocol == "socks":
-            return False, "открытый SOCKS без шифрования"
-
-    if params.protocol == "vless":
-        sec = (params.security or "").strip().lower()
-        flow = (params.flow or "").strip().lower()
-        net = (params.type or "tcp").strip().lower()
-        if sec == "reality":
-            if not _is_valid_reality_pbk(params.pbk or ""):
-                return False, "VLESS Reality без валидного publicKey (pbk)"
-            if not _is_valid_reality_sid(params.sid or ""):
-                return False, "VLESS Reality с некорректным shortId (sid)"
-        if flow == "xtls-rprx-vision" and (
-            sec not in ("tls", "reality") or net != "tcp"
-        ):
-            return False, "несовместимый flow xtls-rprx-vision"
-
-    if params.protocol == "wireguard":
-        if not params.wg_public_key or not params.wg_endpoint:
-            return False, "WireGuard без publicKey или endpoint"
-
-    return True, "ok"
-
-
 def config_dedup_key(link: str) -> Tuple[Any, ...]:
-    """Ключ дедупликации с учётом параметров подключения, а не только host:port."""
+    """Ключ дедупликации с учётом параметров подключения."""
     try:
         p = parse_config_params(link)
         cred = p.id or p.ss_password or p.wg_public_key or p.wg_secret_key or ""
@@ -1054,35 +793,6 @@ def config_dedup_key(link: str) -> Tuple[Any, ...]:
         if t and h:
             return (t, h, port)
         return ("__raw__", link.split("#", 1)[0].strip())
-
-
-def ru_priority_score(link: str) -> int:
-    """Приоритет конфига для РФ: выше число — раньше проверяется и попадает в выдачу."""
-    try:
-        p = parse_config_params(link)
-    except Exception:
-        return 0
-    sec = (p.security or "").lower()
-    net = (p.type or "tcp").lower()
-    score = 0
-    if p.protocol == "vless" and sec == "reality":
-        score += 100
-    elif p.protocol in ("hy2", "hysteria2"):
-        score += 85
-        if p.hy2_obfs:
-            score += 10
-    elif p.protocol == "vless" and sec == "tls":
-        score += 70
-    elif p.protocol == "trojan":
-        score += 65
-    elif p.protocol == "vmess" and sec == "tls":
-        score += 45
-    elif p.protocol == "ss":
-        score += 35
-
-    if net in ("xhttp", "httpupgrade", "grpc", "ws"):
-        score += 10
-    return score
 
 
 def build_xray_config(params: ConfigParams, local_port: int) -> str:
@@ -1144,11 +854,7 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
                 "listen": LOCAL_HOST,
                 "port": LOCALDNSPORT,
                 "protocol": "dokodemo-door",
-                "settings": {
-                    "address": "8.8.8.8",
-                    "network": "tcp,udp",
-                    "port": 53,
-                },
+                "settings": {"address": "8.8.8.8", "network": "tcp,udp", "port": 53},
             }
         )
 
@@ -1207,9 +913,7 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
         "fingerprint": params.fp or "",
     }
     if params.alpn:
-        tls_settings["alpn"] = [
-            a.strip() for a in params.alpn.split(",") if a.strip()
-        ]
+        tls_settings["alpn"] = [a.strip() for a in params.alpn.split(",") if a.strip()]
     if params.security == REALITY:
         tls_settings.update(
             {
@@ -1375,9 +1079,7 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
             "tag": "proxy",
             "protocol": "wireguard",
             "settings": {
-                "address": params.wg_address.split(",")
-                if params.wg_address
-                else [],
+                "address": params.wg_address.split(",") if params.wg_address else [],
                 "mtu": params.wg_mtu,
                 "reserved": reserved,
                 "secretKey": params.wg_secret_key,
@@ -1395,9 +1097,7 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
             },
         }
     else:
-        raise ValueError(
-            f"Неподдерживаемый протокол для Xray: {params.protocol}"
-        )
+        raise ValueError(f"Неподдерживаемый протокол для Xray: {params.protocol}")
 
     outbounds = [outbound]
     if FRAGMENT:
@@ -1464,11 +1164,7 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
         dns["fakedns"] = {"ipPool": "198.18.0.0/15", "poolSize": 10000}
 
     rules = []
-    for key, tag in (
-        ("proxy", "proxy"),
-        ("direct", "direct"),
-        ("block", "block"),
-    ):
+    for key, tag in (("proxy", "proxy"), ("direct", "direct"), ("block", "block")):
         val = routing_sets.get(key, "")
         if not val:
             continue
@@ -1482,26 +1178,11 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
             else:
                 domains.append(item)
         if domains:
-            rules.append(
-                {
-                    "type": "field",
-                    "domain": domains,
-                    "outboundTag": tag,
-                    "enabled": True,
-                }
-            )
+            rules.append({"type": "field", "domain": domains, "outboundTag": tag, "enabled": True})
         if ips:
-            rules.append(
-                {
-                    "type": "field",
-                    "ip": ips,
-                    "outboundTag": tag,
-                    "enabled": True,
-                }
-            )
+            rules.append({"type": "field", "ip": ips, "outboundTag": tag, "enabled": True})
 
     routing = {"domainStrategy": DOMAINSTRATEGY, "rules": rules}
-
     config = {
         "log": {"access": "", "error": "", "loglevel": LOGLEVEL},
         "dns": dns,
@@ -1512,14 +1193,10 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
     return json.dumps(config, indent=4)
 
 
-def start_xray(
-    conf_path: Path, idx: int, err_log_path: Optional[Path] = None
-) -> subprocess.Popen:
+def start_xray(conf_path: Path, idx: int, err_log_path: Optional[Path] = None) -> subprocess.Popen:
     if not XRAY_BIN.exists():
         raise FileNotFoundError(f"Xray не найден: {XRAY_BIN}")
-    stderr_target = (
-        open(err_log_path, "wb") if err_log_path is not None else subprocess.DEVNULL
-    )
+    stderr_target = open(err_log_path, "wb") if err_log_path is not None else subprocess.DEVNULL
     try:
         proc = subprocess.Popen(
             [str(XRAY_BIN), "run", "-c", str(conf_path)],
@@ -1533,14 +1210,10 @@ def start_xray(
     return proc
 
 
-def start_hy2(
-    yaml_path: Path, idx: int, err_log_path: Optional[Path] = None
-) -> subprocess.Popen:
+def start_hy2(yaml_path: Path, idx: int, err_log_path: Optional[Path] = None) -> subprocess.Popen:
     if not HY2_BIN.exists():
         raise FileNotFoundError(f"Hysteria не найден: {HY2_BIN}")
-    stderr_target = (
-        open(err_log_path, "wb") if err_log_path is not None else subprocess.DEVNULL
-    )
+    stderr_target = open(err_log_path, "wb") if err_log_path is not None else subprocess.DEVNULL
     try:
         proc = subprocess.Popen(
             [str(HY2_BIN), "client", "-c", str(yaml_path)],
@@ -1553,20 +1226,6 @@ def start_hy2(
             stderr_target.close()
     process_manager.add_process(f"hysteria_{idx}", proc.pid)
     return proc
-
-
-def _read_stderr_tail(err_log_path: Optional[Path], max_chars: int = 300) -> str:
-    if not err_log_path or not err_log_path.exists():
-        return ""
-    try:
-        content = err_log_path.read_text(
-            encoding="utf-8", errors="ignore"
-        ).strip()
-        if not content:
-            return ""
-        return content[-max_chars:].replace("\n", " | ")
-    except Exception:
-        return ""
 
 
 def build_hy2_yaml(params: ConfigParams, local_port: int) -> dict:
@@ -1634,116 +1293,43 @@ def _wait_for_port(
             with socket.create_connection((host, port), timeout=0.5):
                 return True
         except OSError:
-            time.sleep(0.2)
+            time.sleep(0.15)
     return False
-
-
-def _verify_proxy_response(
-    resp: requests.Response,
-    real_ip: Optional[str] = None,
-    proxy_url: Optional[str] = None,
-    elapsed_ms: float = 0.0,
-) -> Tuple[bool, str]:
-    """
-    Проверяет статус, задержку, заголовки, отсутствие заглушек,
-    выходной IP и (при необходимости) контрольный HTTPS-запрос.
-    Возвращает (ok, reason).
-    """
-    if resp.status_code not in (200, 204):
-        return False, f"http_{resp.status_code}"
-
-    if MAX_LATENCY_MS > 0 and elapsed_ms > MAX_LATENCY_MS:
-        return False, "latency"
-
-    if resp.headers.get("X-Cache-Lookup") or resp.headers.get("Via"):
-        return False, "proxy_header"
-
-    body = (resp.text or "").strip()
-    lower_body = body.lower()
-    if any(marker in lower_body for marker in BLOCK_PAGE_MARKERS):
-        return False, "block_page"
-
-    if resp.status_code == 200 and not body:
-        return False, "empty_body"
-
-    if body:
-        try:
-            data = resp.json()
-            if isinstance(data, dict) and "ip" in data:
-                proxy_ip = str(data.get("ip", "")).strip()
-                if not proxy_ip or _is_private_or_reserved_ip(proxy_ip):
-                    return False, "invalid_ip"
-                if real_ip and proxy_ip == real_ip:
-                    return False, "same_ip"
-                if not real_ip:
-                    return False, "no_real_ip"
-        except ValueError:
-            if "<html" in lower_body and "cloudflare" not in lower_body:
-                return False, "html_stub"
-
-    need_https_check = RU_DOUBLE_CHECK and proxy_url and (
-        str(TEST_URL or "").startswith("http://")
-        or elapsed_ms >= RU_DOUBLE_CHECK_MIN_MS
-    )
-    if need_https_check:
-        try:
-            r2 = requests.get(
-                "https://cp.cloudflare.com/generate_204",
-                proxies={"http": proxy_url, "https": proxy_url},
-                timeout=min(CHECK_TIMEOUT, 7),
-                headers={"Connection": "close"},
-            )
-            if r2.status_code != 204:
-                return False, "https_check_fail"
-        except Exception:
-            return False, "https_timeout"
-
-    return True, "ok"
 
 
 def check_one_config(
     link: str,
     idx: int,
     total: int,
-    real_ip: Optional[str] = None,
     slot_pool: Optional["queue.Queue[int]"] = None,
-) -> Tuple[str, str]:
+) -> Optional[int]:
     """
-    Возвращает (status, reason):
-    - ("ok", "ok"): рабочий конфиг
-    - ("dead", reason): нода недоступна / провалила сетевую проверку
-    - ("error", reason): ошибка парсинга или запуска локального процесса
+    Проверка как в v2rayNG (Real Delay):
+    Возвращает пинг в миллисекундах (int), если узел рабочий, иначе None.
     """
-    print(f"[{idx + 1}/{total}] 🔍 Проверяется узел: {link[:50]}...")
-
     if not CHECK_ENABLED or not TEST_URL:
-        print(f"[{idx + 1}/{total}] ⚠️ Проверка отключена или нет TEST_URL")
-        return "ok", "disabled"
+        return 0
 
     params: Optional[ConfigParams] = None
     local_port = slot_pool.get() if slot_pool is not None else ((idx % 50) + 2)
     xray_conf_path = XRAY_TMP_DIR / f"check_{idx}.json"
     hy2_yaml_path = HY2_TMP_DIR / f"check_{idx}.yaml"
-    xray_err_path = XRAY_TMP_DIR / f"check_{idx}.err.log"
-    hy2_err_path = HY2_TMP_DIR / f"check_{idx}_hy2.err.log"
 
     try:
         try:
             params = parse_config_params(link)
             if not params.address or not params.port:
-                print(
-                    f"[{idx + 1}/{total}] ❌ Пропуск: не удалось извлечь address/port"
-                )
-                return "error", "parse_addr"
+                print(f"[{idx + 1}/{total}] ❌ Ошибка: нет address/port")
+                return None
         except Exception as e:
-            print(f"[{idx + 1}/{total}] ❌ Ошибка парсинга конфига: {e}")
-            return "error", "parse"
+            print(f"[{idx + 1}/{total}] ❌ Ошибка парсинга: {e}")
+            return None
 
         if params.protocol in ("hy2", "hysteria2"):
             hy2_yaml = build_hy2_yaml(params, local_port)
             with open(hy2_yaml_path, "w") as f:
                 yaml.dump(hy2_yaml, f)
-            start_hy2(hy2_yaml_path, idx, hy2_err_path)
+            start_hy2(hy2_yaml_path, idx)
             socks_params = ConfigParams(
                 protocol="socks",
                 address=f"127.0.0.{local_port}",
@@ -1757,32 +1343,13 @@ def check_one_config(
 
         with open(xray_conf_path, "w") as f:
             f.write(xray_conf)
-        xray_proc = start_xray(xray_conf_path, idx, xray_err_path)
+        xray_proc = start_xray(xray_conf_path, idx)
 
         local_host = f"127.0.0.{local_port}"
         http_port = _get_http_port()
-        port_ready = _wait_for_port(
-            local_host, http_port, XRAY_STARTUP_TIMEOUT, proc=xray_proc
-        )
-
-        if not port_ready or xray_proc.poll() is not None:
-            err_tail = _read_stderr_tail(xray_err_path) or _read_stderr_tail(
-                hy2_err_path
-            )
-            extra = f" ({err_tail})" if err_tail else ""
-            print(
-                f"[{idx + 1}/{total}] ❌ Локальный порт {local_host}:{http_port} не поднялся{extra}"
-            )
-            return "dead", "startup"
-
-        try:
-            with socket.create_connection(
-                (local_host, http_port), timeout=PROXY_TCP_TIMEOUT
-            ):
-                pass
-        except OSError:
-            print(f"[{idx + 1}/{total}] ❌ Таймаут TCP к локальному прокси")
-            return "dead", "local_tcp"
+        if not _wait_for_port(local_host, http_port, XRAY_STARTUP_TIMEOUT, proc=xray_proc):
+            print(f"[{idx + 1}/{total}] ❌ Не запустился локальный прокси")
+            return None
 
         proxy_url = f"http://{local_host}:{http_port}"
         proxies = {"http": proxy_url, "https": proxy_url}
@@ -1794,37 +1361,21 @@ def check_one_config(
                 timeout=CHECK_TIMEOUT,
                 headers={"Connection": "close"},
             )
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
-            ok, reason = _verify_proxy_response(
-                r,
-                real_ip=real_ip,
-                proxy_url=proxy_url,
-                elapsed_ms=elapsed_ms,
-            )
+            ping_ms = int((time.monotonic() - t0) * 1000)
+            if r.status_code in (200, 204):
+                print(f"[{idx + 1}/{total}] ✅ {ping_ms} ms")
+                return ping_ms
+            print(f"[{idx + 1}/{total}] ❌ HTTP {r.status_code}")
+            return None
         except Exception:
-            elapsed_ms = 0.0
-            ok, reason = False, "timeout"
-
-        if ok:
-            print(
-                f"[{idx + 1}/{total}] ✅ Рабочий узел ({elapsed_ms:.0f} ms)"
-            )
-            return "ok", "ok"
-        else:
-            err_tail = _read_stderr_tail(xray_err_path) or _read_stderr_tail(
-                hy2_err_path
-            )
-            extra = f" | log: {err_tail}" if err_tail else ""
-            print(
-                f"[{idx + 1}/{total}] ❌ Недоступен ({reason}){extra}"
-            )
-            return "dead", reason
+            print(f"[{idx + 1}/{total}] ❌ Таймаут / недоступен")
+            return None
 
     except Exception as e:
         print(f"[{idx + 1}/{total}] ❌ Ошибка проверки: {e}")
-        return "error", "exception"
+        return None
     finally:
-        for p in (xray_conf_path, hy2_yaml_path, xray_err_path, hy2_err_path):
+        for p in (xray_conf_path, hy2_yaml_path):
             try:
                 p.unlink()
             except Exception:
@@ -1839,113 +1390,56 @@ def check_one_config(
             slot_pool.put(local_port)
 
 
-def check_configs(links: List[str]) -> List[str]:
-    """Проверяет список конфигов с отсечением нерабочих и строгим прерыванием по лимиту 500."""
+def check_configs(links: List[str]) -> List[Tuple[str, int]]:
+    """Возвращает список (link, ping_ms), отсортированный по пингу."""
     if not CHECK_ENABLED:
         print("[i] Проверка отключена (CHECK_ENABLED=False)")
-        return links
+        return [(l, 0) for l in links]
 
-    dead_cache = load_dead_cache()
-    now_ts = int(time.time())
-    filtered_links = []
-    skipped_count = 0
-
-    for link in links:
-        cfg_hash = get_config_hash(link)
-        entry = dead_cache.get(cfg_hash, {})
-        fails = entry.get("fails", 0)
-        next_retry_at = entry.get("next_retry_at", 0)
-        if fails >= DEAD_CACHE_MAX_FAILS and next_retry_at > now_ts:
-            skipped_count += 1
-        else:
-            filtered_links.append(link)
-
-    print(
-        f"[=] Всего строк: {len(links)} | На паузе в dead_cache: {skipped_count} | Осталось к проверке: {len(filtered_links)}"
-    )
-
-    total = len(filtered_links)
+    total = len(links)
     if total == 0:
-        save_dead_cache(dead_cache)
         return []
 
-    real_ip = _get_real_ip()
-    if real_ip:
-        print(f"[i] Внешний IP раннера для сверки прокси: {real_ip}")
-    else:
-        print(
-            "[!] Не удалось определить внешний IP раннера (строгая проверка IP будет отклонять неподтверждённый выход)"
-        )
-
     print(
-        f"\n🚀 Запуск проверки {total} конфигураций (цель: {MAX_WORKING_LIMIT} рабочих) в {TH_MAX_WORKER} потоков...\n"
+        f"\n🚀 Проверка {total} конфигураций в режиме v2rayNG (test_url={TEST_URL}) в {TH_MAX_WORKER} потоков...\n"
     )
 
-    working = []
+    working: List[Tuple[str, int]] = []
     stop_event = threading.Event()
     slot_pool: "queue.Queue[int]" = queue.Queue()
     for s in range(2, 2 + max(TH_MAX_WORKER, 1) + 5):
         slot_pool.put(s)
 
-    try:
-        with ThreadPoolExecutor(max_workers=TH_MAX_WORKER) as executor:
-            futures = {}
-            for i, link in enumerate(filtered_links):
-                if stop_event.is_set():
+    with ThreadPoolExecutor(max_workers=TH_MAX_WORKER) as executor:
+        futures = {}
+        for i, link in enumerate(links):
+            if stop_event.is_set():
+                break
+            fut = executor.submit(check_one_config, link, i, total, slot_pool)
+            futures[fut] = link
+
+        for fut in as_completed(futures):
+            link = futures[fut]
+            if stop_event.is_set():
+                break
+            try:
+                ping_ms = fut.result()
+            except Exception as e:
+                print(f"[!] Ошибка future: {e}")
+                ping_ms = None
+
+            if ping_ms is not None:
+                working.append((link, ping_ms))
+                if len(working) >= MAX_WORKING_LIMIT:
+                    print(f"\n🛑 Лимит в {MAX_WORKING_LIMIT} рабочих конфигов достигнут!")
+                    stop_event.set()
+                    for f in futures:
+                        f.cancel()
                     break
-                fut = executor.submit(
-                    check_one_config, link, i, total, real_ip, slot_pool
-                )
-                futures[fut] = link
 
-            for fut in as_completed(futures):
-                link = futures[fut]
-                if stop_event.is_set():
-                    break
-                try:
-                    status, reason = fut.result()
-                except Exception as e:
-                    print(f"[!] Ошибка future: {e}")
-                    status, reason = "error", "future_error"
-
-                cfg_hash = get_config_hash(link)
-
-                if status == "ok":
-                    dead_cache.pop(cfg_hash, None)
-                    working.append(link)
-                    print(
-                        f"🎯 Набрано рабочих конфигов: {len(working)}/{MAX_WORKING_LIMIT}"
-                    )
-
-                    if len(working) >= MAX_WORKING_LIMIT:
-                        print(
-                            f"\n🛑 Лимит в {MAX_WORKING_LIMIT} рабочих конфигов достигнут! Экстренно останавливаем проверку."
-                        )
-                        stop_event.set()
-                        for f in futures:
-                            f.cancel()
-                        break
-                elif status == "dead":
-                    prev_fails = dead_cache.get(cfg_hash, {}).get("fails", 0)
-                    new_fails = prev_fails + 1
-                    dead_cache[cfg_hash] = {
-                        "fails": new_fails,
-                        "last_check": now_ts,
-                        "next_retry_at": _calc_next_retry(now_ts, new_fails),
-                        "reason": reason,
-                    }
-    finally:
-        save_dead_cache(dead_cache)
-
-    blocked_total = sum(
-        1
-        for item in dead_cache.values()
-        if item.get("fails", 0) >= DEAD_CACHE_MAX_FAILS
-        and item.get("next_retry_at", 0) > now_ts
-    )
-    print(
-        f"\n🎉 Проверка завершена! Рабочих конфигов: {len(working)} | На паузе в черном списке: {blocked_total}"
-    )
+    # Сортируем по пингу (от быстрого к медленному)
+    working.sort(key=lambda item: item[1])
+    print(f"\n🎉 Проверка завершена! Рабочих конфигов: {len(working)}")
     return working
 
 
@@ -1968,17 +1462,13 @@ def encrypt_happ_link(raw_url: str) -> Optional[str]:
             if response.status == 200:
                 data = json.loads(response.read().decode("utf-8"))
                 encrypted_link = data.get("encrypted_link")
-                if encrypted_link and encrypted_link.startswith(
-                    "happ://crypt5/"
-                ):
+                if encrypted_link and encrypted_link.startswith("happ://crypt5/"):
                     print("[✓] Ссылка Happ успешно создана.")
                     return encrypted_link
-                else:
-                    print(f"[!] API Happ вернул неожиданный ответ: {data}")
-                    return None
-            else:
-                print(f"[!] Ошибка API Happ: HTTP {response.status}")
+                print(f"[!] API Happ вернул неожиданный ответ: {data}")
                 return None
+            print(f"[!] Ошибка API Happ: HTTP {response.status}")
+            return None
     except Exception as e:
         print(f"[!] Ошибка при запросе к API Happ: {e}")
         return None
@@ -2025,21 +1515,7 @@ def main() -> int:
 
     print(f"[=] Всего строк: {len(all_links)}")
 
-    # Предфильтр под условия РФ
-    viable_links = []
-    filtered_ru_out = 0
-    for link in all_links:
-        ok_ru, _ = is_ru_viable_config(link)
-        if ok_ru:
-            viable_links.append(link)
-        else:
-            filtered_ru_out += 1
-    all_links = viable_links
-    print(
-        f"[=] После RU-предфильтра: {len(all_links)} (отсеяно слабых/битых: {filtered_ru_out})"
-    )
-
-    # Дедупликация по параметрам подключения
+    # Удаление дубликатов
     seen = set()
     unique_links = []
     for link in all_links:
@@ -2048,22 +1524,13 @@ def main() -> int:
             continue
         seen.add(key)
         unique_links.append(link)
-    all_links = unique_links
-    print(f"[=] После дедупликации: {len(all_links)}")
+    print(f"[=] После удаления дубликатов: {len(unique_links)}")
 
-    # Сортируем по приоритету устойчивости к DPI в РФ
-    all_links.sort(key=ru_priority_score, reverse=True)
+    # Проверка как в v2rayNG (возвращает [(link, ping_ms), ...], уже отсортировано по пингу)
+    working_with_ping = check_configs(unique_links)
 
-    # Проверка работоспособности
-    if CHECK_ENABLED:
-        all_links = check_configs(all_links)
-    else:
-        print("[i] Проверка отключена, используются все конфиги")
-
-    if not all_links:
-        print(
-            "[!] После проверки не осталось рабочих конфигов. merged.txt не обновляется."
-        )
+    if not working_with_ping:
+        print("[!] После проверки не осталось рабочих конфигов. merged.txt не обновляется.")
         current_time = datetime.now().strftime("%d.%m.%Y %H:%M")
         raw_url = "https://raw.githubusercontent.com/A-N-D-R-404/V-Merge.github.io/refs/heads/main/output/merged.txt"
         encrypted = encrypt_happ_link(raw_url) or raw_url
@@ -2082,37 +1549,37 @@ def main() -> int:
         )
         return 0
 
-    # Геолокация (только для рабочих)
-    hosts = [h for _, h, _ in (parse_link(l) for l in all_links) if h]
+    # Геолокация по IP (только для рабочих)
+    hosts = [h for _, h, _ in (parse_link(l) for l, _ in working_with_ping) if h]
     geo = load_geo()
-    print(f"[=] Записей в кэше до: {len(geo)}")
+    print(f"[=] Записей в кэше гео до: {len(geo)}")
     geo = update_geo_cache(hosts, geo)
     save_geo(geo)
-    print(f"[=] Записей в кэше после: {len(geo)}")
+    print(f"[=] Записей в кэше гео после: {len(geo)}")
 
-    # Переименование с флагами
+    # Переименование: флаг + название страны + нумерация + пинг
     renamed = []
-    counter: Dict[str, int] = {}
-    for link in all_links:
+    for i, (link, ping_ms) in enumerate(working_with_ping, 1):
         _, h, _ = parse_link(link)
-        cc = geo.get(h.lower(), "XX") if h else "XX"
-        counter[cc] = counter.get(cc, 0) + 1
-        tag = f"{flag(cc)} {cc} #{counter[cc]}"
+        entry = geo.get(h.lower(), {}) if h else {}
+        cc = entry.get("cc", "XX") if isinstance(entry, dict) else "XX"
+        name = entry.get("name", "") if isinstance(entry, dict) else ""
+        label = country_display(cc, name)
+        ping_part = f" | {ping_ms} ms" if CHECK_ENABLED else ""
+        tag = f"{label} #{i}{ping_part}"
         renamed.append(rename_link(link, tag))
 
     current_time = datetime.now().strftime("%d.%m.%Y %H:%M")
 
     metadata_header = (
         "#profile-title: V-Merge 🚀\n"
-        f"#announce: Обновлено: {current_time} | Конфигов: {len(renamed)} | Автообновление\n"
+        f"#announce: Обновлено: {current_time} | Конфигов: {len(renamed)} | Отсортировано по пингу\n"
         "#profile-web-page-url: https://a-n-d-r-404.github.io/V-Merge.github.io/\n"
         "#support-url: https://t.me/V_Merge_VPN\n"
         "#profile-update-interval: 1\n"
     )
 
-    text = metadata_header + "\n".join(renamed)
-    if renamed:
-        text += "\n"
+    text = metadata_header + "\n".join(renamed) + "\n"
 
     OUT_PLAIN.parent.mkdir(parents=True, exist_ok=True)
     OUT_PLAIN.write_text(text, encoding="utf-8")
