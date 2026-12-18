@@ -26,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -76,9 +77,10 @@ DOUBLE_CHECK_TIMEOUT = 5
 PROXY_TCP_TIMEOUT = 1.5
 PRECHECK_TCP_TIMEOUT = 1.5
 XRAY_STARTUP_TIMEOUT = 6.0
-MAX_LATENCY_MS = 4500  # отсев слишком медленных узлов для РФ
+MAX_LATENCY_MS = 3500  # более строгий отсев медленных узлов
+MAX_IP_REUSE = 3  # отсев повторяющихся выходных IP (пулы/подмены)
 RU_FILTER_WEAK_CIPHERS = True  # отсев открытого VMess без TLS и слабых SS-шифров
-RU_DOUBLE_CHECK = False  # отключено для ускорения; обязательная проверка proxy_ip остаётся
+RU_DOUBLE_CHECK = True  # повторный контрольный запрос для отсева нестабильных нод
 DEAD_CACHE_MAX_FAILS = 3
 DEAD_CACHE_TTL_DAYS = 30
 CHECK_LOC = True
@@ -101,7 +103,6 @@ WEAK_SS_METHODS = {
     "aes-128-cfb8",
     "aes-192-cfb8",
     "aes-256-cfb8",
-    "aes-128-ofb",
     "aes-192-ofb",
     "aes-256-ofb",
     "aes-128-ctr",
@@ -1813,7 +1814,7 @@ def _verify_proxy_response(
     if RU_DOUBLE_CHECK:
         try:
             r2 = sess.get(
-                "http://cp.cloudflare.com/generate_204",
+                "https://www.gstatic.com/generate_204",
                 proxies=proxies,
                 timeout=DOUBLE_CHECK_TIMEOUT,
                 headers={"Connection": "close"},
@@ -1828,9 +1829,9 @@ def _verify_proxy_response(
 
 def check_one_config(
     link: str, idx: int, total: int, real_ip: Optional[str] = None
-) -> str:
+) -> Tuple[str, Optional[str]]:
     """
-    Возвращает:
+    Возвращает (status, proxy_ip):
     - "ok": рабочий конфиг
     - "dead": нода недоступна / провалила сетевую проверку
     - "port_fail": локальный порт Xray/Hysteria не поднялся (кэшируется как неудача)
@@ -1840,7 +1841,7 @@ def check_one_config(
 
     if not CHECK_ENABLED or not TEST_URL:
         print(f"[{idx + 1}/{total}] ⚠️ Проверка отключена или нет TEST_URL")
-        return "ok"
+        return "ok", None
 
     params: Optional[ConfigParams] = None
     reserved_ports: List[int] = []
@@ -1856,16 +1857,16 @@ def check_one_config(
                 print(
                     f"[{idx + 1}/{total}] ❌ Пропуск: не удалось извлечь address/port"
                 )
-                return "error"
+                return "error", None
         except Exception as e:
             print(f"[{idx + 1}/{total}] ❌ Ошибка парсинга конфига: {e}")
-            return "error"
+            return "error", None
 
         # Быстрый TCP pre-check только для TCP-протоколов (UDP hy2/wireguard пропускаем)
         if params.protocol not in ("hy2", "hysteria2", "wireguard"):
             if not _tcp_precheck(params.address, params.port, PRECHECK_TCP_TIMEOUT):
                 print(f"[{idx + 1}/{total}] ❌ TCP pre-check не прошёл")
-                return "dead"
+                return "dead", None
 
         reserved_ports = _reserve_local_ports(3)
         socks_port, http_port, dns_port = reserved_ports
@@ -1911,7 +1912,7 @@ def check_one_config(
             print(
                 f"[{idx + 1}/{total}] ❌ [{params.protocol}] Локальный порт {local_host}:{http_port} не поднялся{extra}"
             )
-            return "port_fail"
+            return "port_fail", None
 
         try:
             with socket.create_connection(
@@ -1920,7 +1921,7 @@ def check_one_config(
                 pass
         except OSError:
             print(f"[{idx + 1}/{total}] ❌ Таймаут TCP к локальному прокси")
-            return "dead"
+            return "dead", None
 
         proxy_url = f"http://{local_host}:{http_port}"
         proxies = {
@@ -1955,7 +1956,7 @@ def check_one_config(
                 f"[{idx + 1}/{total}] ✅ [{params.protocol}] Рабочий узел "
                 f"({elapsed_ms:.0f} ms, HTTP {status_code}, IP: {proxy_ip})"
             )
-            return "ok"
+            return "ok", proxy_ip
         else:
             err_tail = _read_stderr_tail(xray_err_path) or _read_stderr_tail(
                 hy2_err_path
@@ -1965,11 +1966,11 @@ def check_one_config(
             print(
                 f"[{idx + 1}/{total}] ❌ [{params.protocol}] Недоступен / Ошибка проверки{ip_info}{extra}"
             )
-            return "dead"
+            return "dead", proxy_ip
 
     except Exception as e:
         print(f"[{idx + 1}/{total}] ❌ Ошибка проверки: {e}")
-        return "error"
+        return "error", None
     finally:
         for p in (
             xray_conf_path,
@@ -2032,7 +2033,8 @@ def check_configs(links: List[str]) -> List[str]:
     working = []
     stop_event = threading.Event()
     now_ts = int(time.time())
-    stats = {"ok": 0, "dead": 0, "port_fail": 0, "error": 0}
+    stats = {"ok": 0, "dead": 0, "port_fail": 0, "error": 0, "ip_dup": 0}
+    ip_counts: Counter = Counter()
 
     try:
         with ThreadPoolExecutor(max_workers=TH_MAX_WORKER) as executor:
@@ -2050,15 +2052,26 @@ def check_configs(links: List[str]) -> List[str]:
                 if stop_event.is_set():
                     break
                 try:
-                    status = fut.result()
+                    status, proxy_ip = fut.result()
                 except Exception as e:
                     print(f"[!] Ошибка future: {e}")
-                    status = "error"
+                    status, proxy_ip = "error", None
 
-                stats[status] = stats.get(status, 0) + 1
                 cfg_hash = get_config_hash(link)
 
                 if status == "ok":
+                    if proxy_ip:
+                        ip_counts[proxy_ip] += 1
+                        if MAX_IP_REUSE > 0 and ip_counts[proxy_ip] > MAX_IP_REUSE:
+                            stats["ip_dup"] += 1
+                            prev_fails = dead_cache.get(cfg_hash, {}).get("fails", 0)
+                            dead_cache[cfg_hash] = {
+                                "fails": prev_fails + 1,
+                                "last_check": now_ts,
+                            }
+                            continue
+
+                    stats["ok"] += 1
                     dead_cache.pop(cfg_hash, None)
                     working.append(link)
                     print(
@@ -2074,13 +2087,14 @@ def check_configs(links: List[str]) -> List[str]:
                             f.cancel()
                         break
                 elif status in ("dead", "port_fail"):
+                    stats[status] += 1
                     prev_fails = dead_cache.get(cfg_hash, {}).get("fails", 0)
                     dead_cache[cfg_hash] = {
                         "fails": prev_fails + 1,
                         "last_check": now_ts,
                     }
                 else:
-                    pass
+                    stats["error"] += 1
     finally:
         save_dead_cache(dead_cache)
 
@@ -2089,11 +2103,14 @@ def check_configs(links: List[str]) -> List[str]:
         for item in dead_cache.values()
         if item.get("fails", 0) >= DEAD_CACHE_MAX_FAILS
     )
+    top_ips = ", ".join(f"{ip}×{cnt}" for ip, cnt in ip_counts.most_common(5))
     print(
         f"\n🎉 Проверка завершена! Рабочих: {stats['ok']} | Dead: {stats['dead']} | "
-        f"Ошибок порта (в кэш): {stats['port_fail']} | Ошибок парсинга: {stats['error']} | "
-        f"В черном списке: {blocked_total}"
+        f"Повтор IP (отсеяно): {stats['ip_dup']} | Ошибок порта (в кэш): {stats['port_fail']} | "
+        f"Ошибок парсинга: {stats['error']} | В черном списке: {blocked_total}"
     )
+    if top_ips:
+        print(f"[i] Топ выходных IP: {top_ips}")
     return working
 
 
