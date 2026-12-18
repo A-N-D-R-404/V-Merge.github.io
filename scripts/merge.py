@@ -6,8 +6,8 @@ V-Merge: объединённый скрипт сбора, проверки и �
 Поток:
 1. Читает источники из scripts/sources.txt (динамически).
 2. Скачивает, фильтрует под реалии РФ и дедуплицирует конфиги.
-3. Отсеивает ранее известные нерабочие конфиги (dead_cache.json).
-4. Проверяет работоспособность, задержку и выходной IP через Xray/Hysteria.
+3. Отсеивает ранее известные нерабочие конфиги (dead_cache.json) с бэкоффом.
+4. Проверяет работоспособность, задержку, HTTPS и выходной IP через Xray/Hysteria.
 5. Определяет страну для рабочих конфигов (ip-api.com).
 6. Переименовывает с флагами и сохраняет в output/merged.txt.
 7. Обновляет output/happ_link.txt через API Happ.
@@ -17,7 +17,9 @@ import hashlib
 import ipaddress
 import json
 import os
+import queue
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -26,12 +28,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
 import requests
@@ -57,7 +58,7 @@ HY2_BIN = ROOT / "hy2" / "hysteria"
 XRAY_TMP_DIR = ROOT / "xray"
 HY2_TMP_DIR = ROOT / "hy2"
 
-UA = "Mozilla/5.0 (compatible; V-Merge-Bot/1.1)"
+UA = "Mozilla/5.0 (compatible; V-Merge-Bot/1.2)"
 
 # ============================================================
 # Настройки (с упором на работу в РФ)
@@ -69,28 +70,19 @@ RENAME_ENABLED = True
 FORCE_REBUILD = False
 
 CHECK_ENABLED = True
-TH_MAX_WORKER = 8
-SOURCE_FETCH_WORKERS = 12
+TH_MAX_WORKER = 10
 MAX_WORKING_LIMIT = 500
-CHECK_TIMEOUT = 8  # секунд на HTTP-запрос через прокси
-DOUBLE_CHECK_TIMEOUT = 5
-PROXY_TCP_TIMEOUT = 1.5
-PRECHECK_TCP_TIMEOUT = 1.5
-XRAY_STARTUP_TIMEOUT = 6.0
-MAX_LATENCY_MS = 3500  # более строгий отсев медленных узлов
-MAX_IP_REUSE = 3  # отсев повторяющихся выходных IP (пулы/подмены)
+CHECK_TIMEOUT = 12  # секунд на HTTP-запрос через прокси
+PROXY_TCP_TIMEOUT = 2.5
+XRAY_STARTUP_TIMEOUT = 8.0
+MAX_LATENCY_MS = 4500  # отсев слишком медленных узлов для РФ
 RU_FILTER_WEAK_CIPHERS = True  # отсев открытого VMess без TLS и слабых SS-шифров
-RU_DOUBLE_CHECK = True  # повторный контрольный запрос для отсева нестабильных нод
+RU_DOUBLE_CHECK = True  # контрольный HTTPS-запрос для отсева сломанных нод
+RU_DOUBLE_CHECK_MIN_MS = 1500  # повторный запрос для пограничных по latency узлов
 DEAD_CACHE_MAX_FAILS = 3
 DEAD_CACHE_TTL_DAYS = 30
+DEAD_BACKOFF_DAYS = (1, 3, 7, 14)  # экспоненциальный бэкофф между повторами
 CHECK_LOC = True
-
-IP_CHECK_ENDPOINTS = (
-    ("https://api.ipify.org?format=json", "json"),
-    ("https://api.myip.com", "json"),
-    ("https://ifconfig.me/ip", "text"),
-    ("https://icanhazip.com", "text"),
-)
 
 WEAK_SS_METHODS = {
     "none",
@@ -103,6 +95,7 @@ WEAK_SS_METHODS = {
     "aes-128-cfb8",
     "aes-192-cfb8",
     "aes-256-cfb8",
+    "aes-128-ofb",
     "aes-192-ofb",
     "aes-256-ofb",
     "aes-128-ctr",
@@ -111,6 +104,17 @@ WEAK_SS_METHODS = {
     "cast5-cfb",
     "idea-cfb",
     "seed-cfb",
+}
+
+DUMMY_CREDS = {
+    "00000000-0000-0000-0000-000000000000",
+    "11111111-1111-1111-1111-111111111111",
+    "demo",
+    "test",
+    "example",
+    "changeme",
+    "password",
+    "123456",
 }
 
 BLOCK_PAGE_MARKERS = (
@@ -126,73 +130,24 @@ BLOCK_PAGE_MARKERS = (
 
 # 🌍 Расширенная карта флагов стран (ISO 3166-1 alpha-2)
 FLAGS = {
-    "RU": "🇷🇺",
-    "US": "🇺🇸",
-    "DE": "🇩🇪",
-    "NL": "🇳🇱",
-    "FR": "🇫🇷",
-    "GB": "🇬🇧",
-    "FI": "🇫🇮",
-    "SE": "🇸🇪",
-    "TR": "🇹🇷",
-    "JP": "🇯🇵",
-    "KR": "🇰🇷",
-    "SG": "🇸🇬",
-    "CA": "🇨🇦",
-    "PL": "🇵🇱",
-    "UA": "🇺🇦",
-    "KZ": "🇰🇿",
-    "CN": "🇨🇳",
-    "HK": "🇭🇰",
-    "IN": "🇮🇳",
-    "BR": "🇧🇷",
-    "IR": "🇮🇷",
-    "AE": "🇦🇪",
-    "IT": "🇮🇹",
-    "ES": "🇪🇸",
-    "CH": "🇨🇭",
-    "AT": "🇦🇹",
-    "CZ": "🇨🇿",
-    "RO": "🇷🇴",
-    "MD": "🇲🇩",
-    "LV": "🇱🇻",
-    "LT": "🇱🇹",
-    "EE": "🇪🇪",
-    "AM": "🇦🇲",
-    "GE": "🇬🇪",
-    "AZ": "🇦🇿",
-    "IL": "🇮🇱",
-    "AU": "🇦🇺",
-    "NZ": "🇳🇿",
-    "MX": "🇲🇽",
-    "AR": "🇦🇷",
-    "BG": "🇧🇬",
-    "RS": "🇷🇸",
-    "HR": "🇭🇷",
-    "SK": "🇸🇰",
-    "SI": "🇸🇮",
-    "TH": "🇹🇭",
-    "VN": "🇻🇳",
-    "MY": "🇲🇾",
-    "ID": "🇮🇩",
-    "PH": "🇵🇭",
-    "NO": "🇳🇴",
-    "DK": "🇩🇰",
-    "BE": "🇧🇪",
-    "IE": "🇮🇪",
-    "PT": "🇵🇹",
-    "GR": "🇬🇷",
-    "HU": "🇭🇺",
-    "AL": "🇦🇱",
-    "IM": "🇮🇲",
-    "UZ": "🇺🇿",
-    "KG": "🇰🇬",
-    "TW": "🇹🇼",
-    "CY": "🇨🇾",
-    "LU": "🇱🇺",
-    "MT": "🇲🇹",
+    "RU": "🇷🇺", "US": "🇺🇸", "DE": "🇩🇪", "NL": "🇳🇱", "FR": "🇫🇷",
+    "GB": "🇬🇧", "FI": "🇫🇮", "SE": "🇸🇪", "TR": "🇹🇷", "JP": "🇯🇵",
+    "KR": "🇰🇷", "SG": "🇸🇬", "CA": "🇨🇦", "PL": "🇵🇱", "UA": "🇺🇦",
+    "KZ": "🇰🇿", "CN": "🇨🇳", "HK": "🇭🇰", "IN": "🇮🇳", "BR": "🇧🇷",
+    "IR": "🇮🇷", "AE": "🇦🇪", "IT": "🇮🇹", "ES": "🇪🇸", "CH": "🇨🇭",
+    "AT": "🇦🇹", "CZ": "🇨🇿", "RO": "🇷🇴", "MD": "🇲🇩", "LV": "🇱🇻",
+    "LT": "🇱🇹", "EE": "🇪🇪", "AM": "🇦🇲", "GE": "🇬🇪", "AZ": "🇦🇿",
+    "IL": "🇮🇱", "AU": "🇦🇺", "NZ": "🇳🇿", "MX": "🇲🇽", "AR": "🇦🇷",
+    "BG": "🇧🇬", "RS": "🇷🇸", "HR": "🇭🇷", "SK": "🇸🇰", "SI": "🇸🇮",
+    "TH": "🇹🇭", "VN": "🇻🇳", "MY": "🇲🇾", "ID": "🇮🇩", "PH": "🇵🇭",
+    "NO": "🇳🇴", "DK": "🇩🇰", "BE": "🇧🇪", "IE": "🇮🇪", "PT": "🇵🇹",
+    "GR": "🇬🇷", "HU": "🇭🇺", "AL": "🇦🇱", "IM": "🇮🇲", "UZ": "🇺🇿",
+    "KG": "🇰🇬", "TW": "🇹🇼", "CY": "🇨🇾", "LU": "🇱🇺", "MT": "🇲🇹",
     "IS": "🇮🇸",
 }
+
+RE_BASE64URL = re.compile(r"^[A-Za-z0-9_-]+=*$")
+RE_HEX = re.compile(r"^[0-9a-fA-F]*$")
 
 
 def flag(cc: Optional[str]) -> str:
@@ -206,15 +161,15 @@ def flag(cc: Optional[str]) -> str:
     return "🏴"
 
 
-def _is_valid_public_ip(ip_str: str) -> bool:
-    if not ip_str:
+def _is_private_or_reserved_ip(host: str) -> bool:
+    if not host:
         return False
-    clean = ip_str.strip("[]").lower()
+    clean = host.strip("[]").lower()
     if clean in {"localhost", "0.0.0.0", "::", "::1"}:
-        return False
+        return True
     try:
         ip_obj = ipaddress.ip_address(clean)
-        return not (
+        return (
             ip_obj.is_private
             or ip_obj.is_loopback
             or ip_obj.is_link_local
@@ -226,71 +181,22 @@ def _is_valid_public_ip(ip_str: str) -> bool:
         return False
 
 
-def _is_private_or_reserved_ip(host: str) -> bool:
-    if not host:
+def _is_valid_reality_pbk(pbk: str) -> bool:
+    if not pbk:
         return False
-    return not _is_valid_public_ip(host)
+    s = pbk.strip()
+    return 32 <= len(s) <= 64 and bool(RE_BASE64URL.match(s))
+
+
+def _is_valid_reality_sid(sid: str) -> bool:
+    if not sid:
+        return True  # shortId может быть пустым
+    s = sid.strip()
+    return len(s) <= 16 and len(s) % 2 == 0 and bool(RE_HEX.match(s))
 
 
 # ============================================================
-# Кэш конфигурации ядра и резервирование локальных портов
-# ============================================================
-_CORE_CFG_CACHE: Optional[Dict[str, Any]] = None
-_CORE_CFG_LOCK = threading.Lock()
-_PORT_LOCK = threading.Lock()
-_RESERVED_PORTS: Set[int] = set()
-
-
-def _load_core_config() -> Optional[Dict[str, Any]]:
-    global _CORE_CFG_CACHE
-    if _CORE_CFG_CACHE is not None:
-        return _CORE_CFG_CACHE
-    with _CORE_CFG_LOCK:
-        if _CORE_CFG_CACHE is not None:
-            return _CORE_CFG_CACHE
-        with open(CONF_PATH, "r", encoding="utf-8") as f:
-            _CORE_CFG_CACHE = json.load(f)
-        return _CORE_CFG_CACHE
-
-
-def _reserve_local_ports(count: int = 3) -> List[int]:
-    """Резервирует `count` свободных TCP-портов на 127.0.0.1."""
-    reserved: List[int] = []
-    sockets: List[socket.socket] = []
-    try:
-        with _PORT_LOCK:
-            for _ in range(count):
-                for _ in range(200):
-                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    s.bind(("127.0.0.1", 0))
-                    port = s.getsockname()[1]
-                    if port not in _RESERVED_PORTS:
-                        _RESERVED_PORTS.add(port)
-                        reserved.append(port)
-                        sockets.append(s)
-                        break
-                    s.close()
-    finally:
-        for s in sockets:
-            try:
-                s.close()
-            except Exception:
-                pass
-    if len(reserved) < count:
-        _release_local_ports(reserved)
-        raise RuntimeError("Не удалось выделить свободные локальные порты")
-    return reserved
-
-
-def _release_local_ports(ports: List[int]) -> None:
-    with _PORT_LOCK:
-        for p in ports:
-            _RESERVED_PORTS.discard(p)
-
-
-# ============================================================
-# Управление кэшем нерабочих конфигов
+# Управление кэшем нерабочих конфигов (с бэкоффом и причиной)
 # ============================================================
 
 
@@ -300,31 +206,49 @@ def get_config_hash(link: str) -> str:
     return hashlib.md5(base_link.encode("utf-8")).hexdigest()
 
 
+def _calc_next_retry(now_ts: int, fails: int) -> int:
+    if fails < DEAD_CACHE_MAX_FAILS:
+        return now_ts
+    step = min(fails - DEAD_CACHE_MAX_FAILS, len(DEAD_BACKOFF_DAYS) - 1)
+    return now_ts + DEAD_BACKOFF_DAYS[step] * 86400
+
+
 def _normalize_dead_entry(
     raw_entry: Any, now_ts: int
-) -> Optional[Dict[str, int]]:
+) -> Optional[Dict[str, Any]]:
     if isinstance(raw_entry, dict):
         fails = int(raw_entry.get("fails", 0))
         last_check = int(raw_entry.get("last_check", now_ts))
+        next_retry_at = int(
+            raw_entry.get("next_retry_at", _calc_next_retry(last_check, fails))
+        )
+        reason = str(raw_entry.get("reason", "unknown"))
     elif isinstance(raw_entry, (int, float)):
         fails = int(raw_entry)
         last_check = now_ts
+        next_retry_at = _calc_next_retry(last_check, fails)
+        reason = "legacy"
     else:
         return None
     if fails <= 0:
         return None
-    return {"fails": fails, "last_check": last_check}
+    return {
+        "fails": fails,
+        "last_check": last_check,
+        "next_retry_at": next_retry_at,
+        "reason": reason,
+    }
 
 
-def load_dead_cache() -> Dict[str, Dict[str, int]]:
-    """Загружает кэш неудач {hash: {"fails": N, "last_check": ts}} и чистит просроченные записи."""
+def load_dead_cache() -> Dict[str, Dict[str, Any]]:
+    """Загружает кэш неудач и чистит просроченные записи."""
     if not DEAD_CACHE.exists():
         return {}
     now_ts = int(time.time())
     ttl_seconds = DEAD_CACHE_TTL_DAYS * 86400
     try:
         data = json.loads(DEAD_CACHE.read_text(encoding="utf-8"))
-        result: Dict[str, Dict[str, int]] = {}
+        result: Dict[str, Dict[str, Any]] = {}
         removed_expired = 0
 
         if isinstance(data, dict):
@@ -341,6 +265,8 @@ def load_dead_cache() -> Dict[str, Dict[str, int]]:
                 result[str(h)] = {
                     "fails": DEAD_CACHE_MAX_FAILS,
                     "last_check": now_ts,
+                    "next_retry_at": _calc_next_retry(now_ts, DEAD_CACHE_MAX_FAILS),
+                    "reason": "legacy",
                 }
 
         if removed_expired > 0:
@@ -353,12 +279,12 @@ def load_dead_cache() -> Dict[str, Dict[str, int]]:
         return {}
 
 
-def save_dead_cache(dead_map: Dict[str, Dict[str, int]]):
-    """Гарантированно создает папку и сохраняет счётчик нерабочих конфигов с меткой времени."""
+def save_dead_cache(dead_map: Dict[str, Dict[str, Any]]):
+    """Гарантированно создает папку и сохраняет счётчик нерабочих конфигов."""
     try:
         DEAD_CACHE.parent.mkdir(parents=True, exist_ok=True)
         now_ts = int(time.time())
-        cleaned: Dict[str, Dict[str, int]] = {}
+        cleaned: Dict[str, Dict[str, Any]] = {}
         for k, v in dead_map.items():
             entry = _normalize_dead_entry(v, now_ts)
             if entry:
@@ -372,9 +298,10 @@ def save_dead_cache(dead_map: Dict[str, Dict[str, int]]):
             1
             for item in cleaned.values()
             if item.get("fails", 0) >= DEAD_CACHE_MAX_FAILS
+            and item.get("next_retry_at", 0) > now_ts
         )
         print(
-            f"[✓] Кэш неудач сохранен в {DEAD_CACHE.name} ({len(cleaned)} записей, заблокировано: {blocked_count})"
+            f"[✓] Кэш неудач сохранен в {DEAD_CACHE.name} ({len(cleaned)} записей, на паузе: {blocked_count})"
         )
     except Exception as e:
         print(f"[!] Ошибка сохранения {DEAD_CACHE.name}: {e}", file=sys.stderr)
@@ -385,7 +312,7 @@ def save_dead_cache(dead_map: Dict[str, Dict[str, int]]):
 # ============================================================
 
 
-def fetch(url: str, timeout: int = 20) -> str:
+def fetch(url: str, timeout: int = 30) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", errors="ignore")
@@ -471,39 +398,27 @@ def check_sources_changed(
     new_state = dict(old)
     changed = False
     contents: Dict[str, str] = {}
-    lock = threading.Lock()
-
-    def _fetch_one(url: str) -> Tuple[str, Optional[str], Optional[Exception]]:
+    for url in urls:
         try:
-            return url, fetch(url), None
-        except Exception as exc:
-            return url, None, exc
-
-    workers = min(SOURCE_FETCH_WORKERS, max(1, len(urls)))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_fetch_one, url) for url in urls]
-        for fut in as_completed(futures):
-            url, raw, exc = fut.result()
-            with lock:
-                if exc is not None or raw is None:
-                    print(f"[!] {url}: {exc}", file=sys.stderr)
-                    contents[url] = ""
-                    new_state[url] = old.get(url)
-                    continue
-                contents[url] = raw
-                dt = parse_source_updated_at(raw)
-                prev = old.get(url)
-                if dt is None:
-                    h = hashlib.md5(
-                        raw.encode("utf-8", errors="ignore")
-                    ).hexdigest()[:12]
-                    dt = f"hash:{h}"
-                if dt != prev:
-                    changed = True
-                    print(f"[~] {url}\n    было: {prev or '—'} → стало: {dt}")
-                else:
-                    print(f"[=] {url}\n    без изменений ({dt})")
-                new_state[url] = dt
+            raw = fetch(url)
+            contents[url] = raw
+            dt = parse_source_updated_at(raw)
+            prev = old.get(url)
+            if dt is None:
+                h = hashlib.md5(
+                    raw.encode("utf-8", errors="ignore")
+                ).hexdigest()[:12]
+                dt = f"hash:{h}"
+            if dt != prev:
+                changed = True
+                print(f"[~] {url}\n    было: {prev or '—'} → стало: {dt}")
+            else:
+                print(f"[=] {url}\n    без изменений ({dt})")
+            new_state[url] = dt
+        except Exception as e:
+            print(f"[!] {url}: {e}", file=sys.stderr)
+            contents[url] = ""
+            new_state[url] = old.get(url)
     return changed, new_state, contents
 
 
@@ -628,9 +543,9 @@ def update_geo_cache(hosts: List[str], geo: Dict[str, str]) -> Dict[str, str]:
     for i, host in enumerate(to_process, 1):
         was = geo.get(host, "")
         ip = resolve_ip(host)
-        if not ip:
+        if not ip or _is_private_or_reserved_ip(ip):
             geo[host] = "XX"
-            print(f"  [{i}/{len(to_process)}] {host} — не резолвится (XX)")
+            print(f"  [{i}/{len(to_process)}] {host} — не резолвится/приватный (XX)")
             continue
         cc = lookup_country_ip(ip)
         geo[host] = cc
@@ -652,8 +567,9 @@ def update_geo_cache(hosts: List[str], geo: Dict[str, str]) -> Dict[str, str]:
 # ============================================================
 
 try:
-    _loaded_cfg = _load_core_config()
-    TEST_URL = _loaded_cfg["core"]["test_url"] if _loaded_cfg else None
+    with open(CONF_PATH, "r") as f:
+        _cfg = json.load(f)
+        TEST_URL = _cfg["core"]["test_url"]
 except Exception as e:
     print(
         f"[!] Не удалось загрузить {CONF_PATH}: {e}. Проверка будет отключена."
@@ -662,37 +578,24 @@ except Exception as e:
     CHECK_ENABLED = False
 
 
-def _extract_ip_from_response(resp: requests.Response, fmt: str) -> Optional[str]:
-    if resp.status_code != 200:
-        return None
-    raw = (resp.text or "").strip()
-    if not raw or any(m in raw.lower() for m in BLOCK_PAGE_MARKERS):
-        return None
-    if fmt == "json":
-        try:
-            data = resp.json()
-            if isinstance(data, dict):
-                ip = str(data.get("ip", "")).strip()
-                return ip if _is_valid_public_ip(ip) else None
-        except ValueError:
-            return None
-    else:
-        first_line = raw.splitlines()[0].strip()
-        return first_line if _is_valid_public_ip(first_line) else None
-    return None
-
-
 def _get_real_ip() -> Optional[str]:
     """Получает внешний IP раннера (без прокси) для сверки выхода через ноду."""
-    for url, fmt in IP_CHECK_ENDPOINTS:
+    endpoints = [
+        ("https://api.ipify.org?format=json", lambda r: r.json().get("ip", "")),
+        ("https://ifconfig.me/ip", lambda r: r.text.strip()),
+        ("https://icanhazip.com", lambda r: r.text.strip()),
+        ("https://api.myip.com", lambda r: r.json().get("ip", "")),
+    ]
+    for url, extractor in endpoints:
         for _ in range(2):
             try:
-                r = requests.get(url, timeout=6, headers={"Connection": "close"})
-                ip = _extract_ip_from_response(r, fmt)
-                if ip:
-                    return ip
+                r = requests.get(url, timeout=8)
+                if r.status_code == 200:
+                    ip = str(extractor(r)).strip()
+                    if ip and (ip.count(".") == 3 or ":" in ip):
+                        return ip
             except Exception:
-                time.sleep(0.2)
+                time.sleep(0.3)
     return None
 
 
@@ -715,14 +618,12 @@ class ProcessManager:
             else:
                 return
         try:
-            proc = psutil.Process(pid_to_stop)
-            if proc.is_running():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=0.15)
-                except psutil.TimeoutExpired:
-                    proc.kill()
-        except (ProcessLookupError, psutil.NoSuchProcess, psutil.ZombieProcess):
+            if psutil.pid_exists(pid_to_stop):
+                os.kill(pid_to_stop, signal.SIGTERM)
+                time.sleep(0.5)
+                if psutil.pid_exists(pid_to_stop):
+                    os.kill(pid_to_stop, signal.SIGKILL)
+        except (ProcessLookupError, psutil.NoSuchProcess):
             pass
         except Exception as e:
             print(f"  [!] Ошибка остановки PID {pid_to_stop}: {e}")
@@ -890,24 +791,16 @@ def parse_config_params(config: str) -> ConfigParams:
         query = main_config.split("?", 1)[1] if "?" in main_config else ""
         p = _parse_query_params(query)
         host_params = {
-            "tcp": p.get("host"),
-            "ws": p.get("host"),
-            "h2": p.get("host"),
-            "httpupgrade": p.get("host"),
-            "xhttp": p.get("host"),
-            "splithttp": p.get("host"),
-            "quic": p.get("quicSecurity"),
+            "tcp": p.get("host"), "ws": p.get("host"), "h2": p.get("host"),
+            "httpupgrade": p.get("host"), "xhttp": p.get("host"),
+            "splithttp": p.get("host"), "quic": p.get("quicSecurity"),
             "grpc": p.get("authority"),
         }
         path_params = {
-            "ws": p.get("path"),
-            "h2": p.get("path"),
-            "httpupgrade": p.get("path"),
-            "splithttp": p.get("path"),
-            "xhttp": p.get("path"),
-            "kcp": p.get("seed"),
-            "grpc": p.get("serviceName"),
-            "quic": p.get("key"),
+            "ws": p.get("path"), "h2": p.get("path"),
+            "httpupgrade": p.get("path"), "splithttp": p.get("path"),
+            "xhttp": p.get("path"), "kcp": p.get("seed"),
+            "grpc": p.get("serviceName"), "quic": p.get("key"),
         }
         typ = p.get("type", "tcp")
         return ConfigParams(
@@ -960,24 +853,16 @@ def parse_config_params(config: str) -> ConfigParams:
             prefix = main_config.split("@", 1)[0]
             pwd = prefix.split("://", 1)[1] if "://" in prefix else prefix
         host_params = {
-            "tcp": p.get("host"),
-            "ws": p.get("host"),
-            "h2": p.get("host"),
-            "httpupgrade": p.get("host"),
-            "xhttp": p.get("host"),
-            "splithttp": p.get("host"),
-            "quic": p.get("quicSecurity"),
+            "tcp": p.get("host"), "ws": p.get("host"), "h2": p.get("host"),
+            "httpupgrade": p.get("host"), "xhttp": p.get("host"),
+            "splithttp": p.get("host"), "quic": p.get("quicSecurity"),
             "grpc": p.get("authority"),
         }
         path_params = {
-            "ws": p.get("path"),
-            "h2": p.get("path"),
-            "httpupgrade": p.get("path"),
-            "splithttp": p.get("path"),
-            "xhttp": p.get("path"),
-            "kcp": p.get("seed"),
-            "grpc": p.get("serviceName"),
-            "quic": p.get("key"),
+            "ws": p.get("path"), "h2": p.get("path"),
+            "httpupgrade": p.get("path"), "splithttp": p.get("path"),
+            "xhttp": p.get("path"), "kcp": p.get("seed"),
+            "grpc": p.get("serviceName"), "quic": p.get("key"),
         }
         typ = p.get("type", "tcp")
         return ConfigParams(
@@ -1091,7 +976,7 @@ def parse_config_params(config: str) -> ConfigParams:
 
 def is_ru_viable_config(link: str) -> Tuple[bool, str]:
     """
-    Быстрый предфильтр под условия фильтрации в РФ до запуска прокси-ядра.
+    Расширенный предфильтр до запуска прокси-ядра.
     Возвращает (is_ok, reason).
     """
     try:
@@ -1104,6 +989,12 @@ def is_ru_viable_config(link: str) -> Tuple[bool, str]:
 
     if _is_private_or_reserved_ip(params.address):
         return False, f"локальный/зарезервированный адрес ({params.address})"
+
+    cred = (params.id or params.ss_password or "").strip().lower()
+    if params.protocol in ("vless", "vmess", "trojan", "ss") and (
+        not cred or cred in DUMMY_CREDS
+    ):
+        return False, "пустой или шаблонный UUID/пароль"
 
     if RU_FILTER_WEAK_CIPHERS:
         if params.protocol == "vmess":
@@ -1123,8 +1014,21 @@ def is_ru_viable_config(link: str) -> Tuple[bool, str]:
 
     if params.protocol == "vless":
         sec = (params.security or "").strip().lower()
-        if sec == "reality" and not params.pbk:
-            return False, "VLESS Reality без publicKey (pbk)"
+        flow = (params.flow or "").strip().lower()
+        net = (params.type or "tcp").strip().lower()
+        if sec == "reality":
+            if not _is_valid_reality_pbk(params.pbk or ""):
+                return False, "VLESS Reality без валидного publicKey (pbk)"
+            if not _is_valid_reality_sid(params.sid or ""):
+                return False, "VLESS Reality с некорректным shortId (sid)"
+        if flow == "xtls-rprx-vision" and (
+            sec not in ("tls", "reality") or net != "tcp"
+        ):
+            return False, "несовместимый flow xtls-rprx-vision"
+
+    if params.protocol == "wireguard":
+        if not params.wg_public_key or not params.wg_endpoint:
+            return False, "WireGuard без publicKey или endpoint"
 
     return True, "ok"
 
@@ -1181,18 +1085,17 @@ def ru_priority_score(link: str) -> int:
     return score
 
 
-def build_xray_config(
-    params: ConfigParams,
-    socks_port: int,
-    http_port: int,
-    dns_port: int,
-) -> str:
-    cfg = _load_core_config() or {}
+def build_xray_config(params: ConfigParams, local_port: int) -> str:
+    with open(CONF_PATH, "r") as f:
+        cfg = json.load(f)
     core = cfg["core"]
     dns_sets = core["dns"]
     mux_sets = core["mux"]
     frag_sets = core["fragment"]
     routing_sets = core["routing_rules"]
+    inbound_ports = core["inbound_ports"]
+    SOCKS_PORT = inbound_ports["socks"]
+    HTTP_PORT = inbound_ports["http"]
     LOGLEVEL = core["log_level"]
     SNIFFING = core["sniffing_enabled"]
     DOMAINSTRATEGY = core["domain_strategy"]
@@ -1200,6 +1103,7 @@ def build_xray_config(
     DOMESTICDNS = dns_sets["domestic_server"]
     ENABLELOCALDNS = dns_sets["enabled"]
     ENABLEFAKEDNS = dns_sets["fake_dns_enabled"]
+    LOCALDNSPORT = dns_sets["local_port"]
     MUX_ENABLE = mux_sets["enabled"]
     CONCURRENCY = mux_sets["concurrency"]
     FRAGMENT = frag_sets["enabled"]
@@ -1208,14 +1112,14 @@ def build_xray_config(
     INTERVAL = frag_sets["interval"]
     ALLOWINCREASE = core["allow_insecure_tls"]
 
-    LOCAL_HOST = "127.0.0.1"
+    LOCAL_HOST = f"127.0.0.{local_port}"
     TLS = "tls"
     REALITY = "reality"
 
     inbounds = [
         {
             "tag": "socks",
-            "port": socks_port,
+            "port": SOCKS_PORT,
             "protocol": "socks",
             "listen": LOCAL_HOST,
             "sniffing": {
@@ -1227,7 +1131,7 @@ def build_xray_config(
         },
         {
             "tag": "http",
-            "port": http_port,
+            "port": HTTP_PORT,
             "protocol": "http",
             "listen": LOCAL_HOST,
             "settings": {"userLevel": 8},
@@ -1238,7 +1142,7 @@ def build_xray_config(
             {
                 "tag": "dns-in",
                 "listen": LOCAL_HOST,
-                "port": dns_port,
+                "port": LOCALDNSPORT,
                 "protocol": "dokodemo-door",
                 "settings": {
                     "address": "8.8.8.8",
@@ -1403,11 +1307,7 @@ def build_xray_config(
         }
     elif params.protocol == "ss":
         sockopt = (
-            {
-                "dialerProxy": "fragment",
-                "tcpKeepAliveIdle": 100,
-                "mark": 255,
-            }
+            {"dialerProxy": "fragment", "tcpKeepAliveIdle": 100, "mark": 255}
             if FRAGMENT
             else None
         )
@@ -1609,7 +1509,7 @@ def build_xray_config(
         "outbounds": outbounds,
         "routing": routing,
     }
-    return json.dumps(config, indent=2)
+    return json.dumps(config, indent=4)
 
 
 def start_xray(
@@ -1669,7 +1569,13 @@ def _read_stderr_tail(err_log_path: Optional[Path], max_chars: int = 300) -> str
         return ""
 
 
-def build_hy2_yaml(params: ConfigParams, hy2_socks_port: int, hy2_http_port: int) -> dict:
+def build_hy2_yaml(params: ConfigParams, local_port: int) -> dict:
+    with open(CONF_PATH, "r") as f:
+        cfg = json.load(f)
+    SOCKS_PORT = cfg["core"]["inbound_ports"]["socks"]
+    HTTP_PORT = cfg["core"]["inbound_ports"]["http"]
+    LOCAL_HOST = f"127.0.0.{local_port}"
+
     y = {
         "server": f"{params.address}:{params.port}",
         "auth": params.ss_password,
@@ -1704,73 +1610,32 @@ def build_hy2_yaml(params: ConfigParams, hy2_socks_port: int, hy2_http_port: int
             },
             "fastOpen": True,
             "lazy": True,
-            "socks5": {"listen": f"127.0.0.1:{hy2_socks_port}"},
-            "http": {"listen": f"127.0.0.1:{hy2_http_port}"},
+            "socks5": {"listen": f"{LOCAL_HOST}:{SOCKS_PORT + 2}"},
+            "http": {"listen": f"{LOCAL_HOST}:{HTTP_PORT + 2}"},
         }
     )
     return y
 
 
-def _tcp_precheck(host: str, port: int, timeout: float) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+def _get_http_port() -> int:
+    with open(CONF_PATH, "r") as f:
+        cfg = json.load(f)
+    return cfg["core"]["inbound_ports"]["http"]
 
 
 def _wait_for_port(
     host: str, port: int, timeout: float, proc: Optional[subprocess.Popen] = None
 ) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
         if proc is not None and proc.poll() is not None:
             return False
         try:
-            with socket.create_connection((host, port), timeout=0.25):
+            with socket.create_connection((host, port), timeout=0.5):
                 return True
         except OSError:
-            time.sleep(0.05)
+            time.sleep(0.2)
     return False
-
-
-_THREAD_LOCAL = threading.local()
-
-
-def _get_http_session() -> requests.Session:
-    sess = getattr(_THREAD_LOCAL, "session", None)
-    if sess is None:
-        sess = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(
-            pool_connections=4, pool_maxsize=8, max_retries=0
-        )
-        sess.mount("http://", adapter)
-        sess.mount("https://", adapter)
-        _THREAD_LOCAL.session = sess
-    return sess
-
-
-def _fetch_proxy_exit_ip(
-    sess: requests.Session, proxies: Dict[str, str], real_ip: Optional[str]
-) -> Optional[str]:
-    """Обязательно подтверждает выходной IP через прокси (не совпадающий с real_ip)."""
-    for url, fmt in IP_CHECK_ENDPOINTS:
-        try:
-            r = sess.get(
-                url,
-                proxies=proxies,
-                timeout=min(CHECK_TIMEOUT, 6),
-                headers={"Connection": "close"},
-            )
-            ip = _extract_ip_from_response(r, fmt)
-            if not ip:
-                continue
-            if real_ip and ip == real_ip:
-                return None
-            return ip
-        except Exception:
-            continue
-    return None
 
 
 def _verify_proxy_response(
@@ -1778,73 +1643,85 @@ def _verify_proxy_response(
     real_ip: Optional[str] = None,
     proxy_url: Optional[str] = None,
     elapsed_ms: float = 0.0,
-) -> Tuple[bool, Optional[str]]:
+) -> Tuple[bool, str]:
     """
-    Проверяет статус, задержку, отсутствие страниц блокировки/заглушек,
-    реальный выходной IP через прокси и (при RU_DOUBLE_CHECK) повторный проход.
-    Возвращает (ok, proxy_ip).
+    Проверяет статус, задержку, заголовки, отсутствие заглушек,
+    выходной IP и (при необходимости) контрольный HTTPS-запрос.
+    Возвращает (ok, reason).
     """
     if resp.status_code not in (200, 204):
-        return False, None
+        return False, f"http_{resp.status_code}"
 
     if MAX_LATENCY_MS > 0 and elapsed_ms > MAX_LATENCY_MS:
-        return False, None
+        return False, "latency"
+
+    if resp.headers.get("X-Cache-Lookup") or resp.headers.get("Via"):
+        return False, "proxy_header"
 
     body = (resp.text or "").strip()
     lower_body = body.lower()
     if any(marker in lower_body for marker in BLOCK_PAGE_MARKERS):
-        return False, None
+        return False, "block_page"
 
     if resp.status_code == 200 and not body:
-        return False, None
+        return False, "empty_body"
 
-    if "<html" in lower_body and "cloudflare" not in lower_body:
-        return False, None
-
-    if not proxy_url:
-        return False, None
-
-    proxies = {"http": proxy_url, "https": proxy_url}
-    sess = _get_http_session()
-
-    proxy_ip = _fetch_proxy_exit_ip(sess, proxies, real_ip)
-    if not proxy_ip:
-        return False, None
-
-    if RU_DOUBLE_CHECK:
+    if body:
         try:
-            r2 = sess.get(
-                "https://www.gstatic.com/generate_204",
-                proxies=proxies,
-                timeout=DOUBLE_CHECK_TIMEOUT,
+            data = resp.json()
+            if isinstance(data, dict) and "ip" in data:
+                proxy_ip = str(data.get("ip", "")).strip()
+                if not proxy_ip or _is_private_or_reserved_ip(proxy_ip):
+                    return False, "invalid_ip"
+                if real_ip and proxy_ip == real_ip:
+                    return False, "same_ip"
+                if not real_ip:
+                    return False, "no_real_ip"
+        except ValueError:
+            if "<html" in lower_body and "cloudflare" not in lower_body:
+                return False, "html_stub"
+
+    need_https_check = RU_DOUBLE_CHECK and proxy_url and (
+        str(TEST_URL or "").startswith("http://")
+        or elapsed_ms >= RU_DOUBLE_CHECK_MIN_MS
+    )
+    if need_https_check:
+        try:
+            r2 = requests.get(
+                "https://cp.cloudflare.com/generate_204",
+                proxies={"http": proxy_url, "https": proxy_url},
+                timeout=min(CHECK_TIMEOUT, 7),
                 headers={"Connection": "close"},
             )
             if r2.status_code != 204:
-                return False, proxy_ip
+                return False, "https_check_fail"
         except Exception:
-            return False, proxy_ip
+            return False, "https_timeout"
 
-    return True, proxy_ip
+    return True, "ok"
 
 
 def check_one_config(
-    link: str, idx: int, total: int, real_ip: Optional[str] = None
-) -> Tuple[str, Optional[str]]:
+    link: str,
+    idx: int,
+    total: int,
+    real_ip: Optional[str] = None,
+    slot_pool: Optional["queue.Queue[int]"] = None,
+) -> Tuple[str, str]:
     """
-    Возвращает (status, proxy_ip):
-    - "ok": рабочий конфиг
-    - "dead": нода недоступна / провалила сетевую проверку
-    - "port_fail": локальный порт Xray/Hysteria не поднялся (кэшируется как неудача)
-    - "error": ошибка парсинга или неожиданное исключение
+    Возвращает (status, reason):
+    - ("ok", "ok"): рабочий конфиг
+    - ("dead", reason): нода недоступна / провалила сетевую проверку
+    - ("error", reason): ошибка парсинга или запуска локального процесса
     """
     print(f"[{idx + 1}/{total}] 🔍 Проверяется узел: {link[:50]}...")
 
     if not CHECK_ENABLED or not TEST_URL:
         print(f"[{idx + 1}/{total}] ⚠️ Проверка отключена или нет TEST_URL")
-        return "ok", None
+        return "ok", "disabled"
 
     params: Optional[ConfigParams] = None
-    reserved_ports: List[int] = []
+    local_port = slot_pool.get() if slot_pool is not None else ((idx % 50) + 2)
     xray_conf_path = XRAY_TMP_DIR / f"check_{idx}.json"
     hy2_yaml_path = HY2_TMP_DIR / f"check_{idx}.yaml"
     xray_err_path = XRAY_TMP_DIR / f"check_{idx}.err.log"
@@ -1857,49 +1734,33 @@ def check_one_config(
                 print(
                     f"[{idx + 1}/{total}] ❌ Пропуск: не удалось извлечь address/port"
                 )
-                return "error", None
+                return "error", "parse_addr"
         except Exception as e:
             print(f"[{idx + 1}/{total}] ❌ Ошибка парсинга конфига: {e}")
-            return "error", None
+            return "error", "parse"
 
-        # Быстрый TCP pre-check только для TCP-протоколов (UDP hy2/wireguard пропускаем)
-        if params.protocol not in ("hy2", "hysteria2", "wireguard"):
-            if not _tcp_precheck(params.address, params.port, PRECHECK_TCP_TIMEOUT):
-                print(f"[{idx + 1}/{total}] ❌ TCP pre-check не прошёл")
-                return "dead", None
-
-        reserved_ports = _reserve_local_ports(3)
-        socks_port, http_port, dns_port = reserved_ports
-
-        hy2_proc: Optional[subprocess.Popen] = None
         if params.protocol in ("hy2", "hysteria2"):
-            hy2_ports = _reserve_local_ports(2)
-            reserved_ports.extend(hy2_ports)
-            hy2_socks_port, hy2_http_port = hy2_ports
-            hy2_yaml = build_hy2_yaml(params, hy2_socks_port, hy2_http_port)
-            with open(hy2_yaml_path, "w", encoding="utf-8") as f:
+            hy2_yaml = build_hy2_yaml(params, local_port)
+            with open(hy2_yaml_path, "w") as f:
                 yaml.dump(hy2_yaml, f)
-            hy2_proc = start_hy2(hy2_yaml_path, idx, hy2_err_path)
+            start_hy2(hy2_yaml_path, idx, hy2_err_path)
             socks_params = ConfigParams(
                 protocol="socks",
-                address="127.0.0.1",
-                port=hy2_socks_port,
+                address=f"127.0.0.{local_port}",
+                port=int(hy2_yaml["socks5"]["listen"].split(":")[-1]),
                 socks_user="",
                 ss_password="",
             )
-            xray_conf = build_xray_config(
-                socks_params, socks_port, http_port, dns_port
-            )
+            xray_conf = build_xray_config(socks_params, local_port)
         else:
-            xray_conf = build_xray_config(
-                params, socks_port, http_port, dns_port
-            )
+            xray_conf = build_xray_config(params, local_port)
 
-        with open(xray_conf_path, "w", encoding="utf-8") as f:
+        with open(xray_conf_path, "w") as f:
             f.write(xray_conf)
         xray_proc = start_xray(xray_conf_path, idx, xray_err_path)
 
-        local_host = "127.0.0.1"
+        local_host = f"127.0.0.{local_port}"
+        http_port = _get_http_port()
         port_ready = _wait_for_port(
             local_host, http_port, XRAY_STARTUP_TIMEOUT, proc=xray_proc
         )
@@ -1910,9 +1771,9 @@ def check_one_config(
             )
             extra = f" ({err_tail})" if err_tail else ""
             print(
-                f"[{idx + 1}/{total}] ❌ [{params.protocol}] Локальный порт {local_host}:{http_port} не поднялся{extra}"
+                f"[{idx + 1}/{total}] ❌ Локальный порт {local_host}:{http_port} не поднялся{extra}"
             )
-            return "port_fail", None
+            return "dead", "startup"
 
         try:
             with socket.create_connection(
@@ -1921,27 +1782,20 @@ def check_one_config(
                 pass
         except OSError:
             print(f"[{idx + 1}/{total}] ❌ Таймаут TCP к локальному прокси")
-            return "dead", None
+            return "dead", "local_tcp"
 
         proxy_url = f"http://{local_host}:{http_port}"
-        proxies = {
-            "http": proxy_url,
-            "https": proxy_url,
-        }
-        sess = _get_http_session()
-        status_code = 0
-        proxy_ip: Optional[str] = None
+        proxies = {"http": proxy_url, "https": proxy_url}
         try:
             t0 = time.monotonic()
-            r = sess.get(
+            r = requests.get(
                 TEST_URL,
                 proxies=proxies,
                 timeout=CHECK_TIMEOUT,
                 headers={"Connection": "close"},
             )
             elapsed_ms = (time.monotonic() - t0) * 1000.0
-            status_code = r.status_code
-            ok, proxy_ip = _verify_proxy_response(
+            ok, reason = _verify_proxy_response(
                 r,
                 real_ip=real_ip,
                 proxy_url=proxy_url,
@@ -1949,35 +1803,28 @@ def check_one_config(
             )
         except Exception:
             elapsed_ms = 0.0
-            ok = False
+            ok, reason = False, "timeout"
 
         if ok:
             print(
-                f"[{idx + 1}/{total}] ✅ [{params.protocol}] Рабочий узел "
-                f"({elapsed_ms:.0f} ms, HTTP {status_code}, IP: {proxy_ip})"
+                f"[{idx + 1}/{total}] ✅ Рабочий узел ({elapsed_ms:.0f} ms)"
             )
-            return "ok", proxy_ip
+            return "ok", "ok"
         else:
             err_tail = _read_stderr_tail(xray_err_path) or _read_stderr_tail(
                 hy2_err_path
             )
             extra = f" | log: {err_tail}" if err_tail else ""
-            ip_info = f" | IP: {proxy_ip}" if proxy_ip else ""
             print(
-                f"[{idx + 1}/{total}] ❌ [{params.protocol}] Недоступен / Ошибка проверки{ip_info}{extra}"
+                f"[{idx + 1}/{total}] ❌ Недоступен ({reason}){extra}"
             )
-            return "dead", proxy_ip
+            return "dead", reason
 
     except Exception as e:
         print(f"[{idx + 1}/{total}] ❌ Ошибка проверки: {e}")
-        return "error", None
+        return "error", "exception"
     finally:
-        for p in (
-            xray_conf_path,
-            hy2_yaml_path,
-            xray_err_path,
-            hy2_err_path,
-        ):
+        for p in (xray_conf_path, hy2_yaml_path, xray_err_path, hy2_err_path):
             try:
                 p.unlink()
             except Exception:
@@ -1988,7 +1835,8 @@ def check_one_config(
             process_manager.stop_process(f"xray_{idx}")
         except Exception:
             pass
-        _release_local_ports(reserved_ports)
+        if slot_pool is not None:
+            slot_pool.put(local_port)
 
 
 def check_configs(links: List[str]) -> List[str]:
@@ -1998,19 +1846,22 @@ def check_configs(links: List[str]) -> List[str]:
         return links
 
     dead_cache = load_dead_cache()
+    now_ts = int(time.time())
     filtered_links = []
     skipped_count = 0
 
     for link in links:
         cfg_hash = get_config_hash(link)
-        fails = dead_cache.get(cfg_hash, {}).get("fails", 0)
-        if fails >= DEAD_CACHE_MAX_FAILS:
+        entry = dead_cache.get(cfg_hash, {})
+        fails = entry.get("fails", 0)
+        next_retry_at = entry.get("next_retry_at", 0)
+        if fails >= DEAD_CACHE_MAX_FAILS and next_retry_at > now_ts:
             skipped_count += 1
         else:
             filtered_links.append(link)
 
     print(
-        f"[=] Всего строк: {len(links)} | В черном списке (пропущено): {skipped_count} | Осталось к проверке: {len(filtered_links)}"
+        f"[=] Всего строк: {len(links)} | На паузе в dead_cache: {skipped_count} | Осталось к проверке: {len(filtered_links)}"
     )
 
     total = len(filtered_links)
@@ -2032,9 +1883,9 @@ def check_configs(links: List[str]) -> List[str]:
 
     working = []
     stop_event = threading.Event()
-    now_ts = int(time.time())
-    stats = {"ok": 0, "dead": 0, "port_fail": 0, "error": 0, "ip_dup": 0}
-    ip_counts: Counter = Counter()
+    slot_pool: "queue.Queue[int]" = queue.Queue()
+    for s in range(2, 2 + max(TH_MAX_WORKER, 1) + 5):
+        slot_pool.put(s)
 
     try:
         with ThreadPoolExecutor(max_workers=TH_MAX_WORKER) as executor:
@@ -2043,7 +1894,7 @@ def check_configs(links: List[str]) -> List[str]:
                 if stop_event.is_set():
                     break
                 fut = executor.submit(
-                    check_one_config, link, i, total, real_ip
+                    check_one_config, link, i, total, real_ip, slot_pool
                 )
                 futures[fut] = link
 
@@ -2052,26 +1903,14 @@ def check_configs(links: List[str]) -> List[str]:
                 if stop_event.is_set():
                     break
                 try:
-                    status, proxy_ip = fut.result()
+                    status, reason = fut.result()
                 except Exception as e:
                     print(f"[!] Ошибка future: {e}")
-                    status, proxy_ip = "error", None
+                    status, reason = "error", "future_error"
 
                 cfg_hash = get_config_hash(link)
 
                 if status == "ok":
-                    if proxy_ip:
-                        ip_counts[proxy_ip] += 1
-                        if MAX_IP_REUSE > 0 and ip_counts[proxy_ip] > MAX_IP_REUSE:
-                            stats["ip_dup"] += 1
-                            prev_fails = dead_cache.get(cfg_hash, {}).get("fails", 0)
-                            dead_cache[cfg_hash] = {
-                                "fails": prev_fails + 1,
-                                "last_check": now_ts,
-                            }
-                            continue
-
-                    stats["ok"] += 1
                     dead_cache.pop(cfg_hash, None)
                     working.append(link)
                     print(
@@ -2086,15 +1925,15 @@ def check_configs(links: List[str]) -> List[str]:
                         for f in futures:
                             f.cancel()
                         break
-                elif status in ("dead", "port_fail"):
-                    stats[status] += 1
+                elif status == "dead":
                     prev_fails = dead_cache.get(cfg_hash, {}).get("fails", 0)
+                    new_fails = prev_fails + 1
                     dead_cache[cfg_hash] = {
-                        "fails": prev_fails + 1,
+                        "fails": new_fails,
                         "last_check": now_ts,
+                        "next_retry_at": _calc_next_retry(now_ts, new_fails),
+                        "reason": reason,
                     }
-                else:
-                    stats["error"] += 1
     finally:
         save_dead_cache(dead_cache)
 
@@ -2102,15 +1941,11 @@ def check_configs(links: List[str]) -> List[str]:
         1
         for item in dead_cache.values()
         if item.get("fails", 0) >= DEAD_CACHE_MAX_FAILS
+        and item.get("next_retry_at", 0) > now_ts
     )
-    top_ips = ", ".join(f"{ip}×{cnt}" for ip, cnt in ip_counts.most_common(5))
     print(
-        f"\n🎉 Проверка завершена! Рабочих: {stats['ok']} | Dead: {stats['dead']} | "
-        f"Повтор IP (отсеяно): {stats['ip_dup']} | Ошибок порта (в кэш): {stats['port_fail']} | "
-        f"Ошибок парсинга: {stats['error']} | В черном списке: {blocked_total}"
+        f"\n🎉 Проверка завершена! Рабочих конфигов: {len(working)} | На паузе в черном списке: {blocked_total}"
     )
-    if top_ips:
-        print(f"[i] Топ выходных IP: {top_ips}")
     return working
 
 
