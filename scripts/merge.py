@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import psutil
 import requests
@@ -68,7 +68,7 @@ RENAME_ENABLED = True
 FORCE_REBUILD = False
 
 CHECK_ENABLED = True
-TH_MAX_WORKER = 24
+TH_MAX_WORKER = 16
 SOURCE_FETCH_WORKERS = 12
 MAX_WORKING_LIMIT = 500
 CHECK_TIMEOUT = 8  # секунд на HTTP-запрос через прокси
@@ -219,10 +219,12 @@ def _is_private_or_reserved_ip(host: str) -> bool:
 
 
 # ============================================================
-# Кэш конфигурации ядра
+# Кэш конфигурации ядра и резервирование локальных портов
 # ============================================================
 _CORE_CFG_CACHE: Optional[Dict[str, Any]] = None
 _CORE_CFG_LOCK = threading.Lock()
+_PORT_LOCK = threading.Lock()
+_RESERVED_PORTS: Set[int] = set()
 
 
 def _load_core_config() -> Optional[Dict[str, Any]]:
@@ -235,6 +237,42 @@ def _load_core_config() -> Optional[Dict[str, Any]]:
         with open(CONF_PATH, "r", encoding="utf-8") as f:
             _CORE_CFG_CACHE = json.load(f)
         return _CORE_CFG_CACHE
+
+
+def _reserve_local_ports(count: int = 3) -> List[int]:
+    """Резервирует `count` свободных TCP-портов на 127.0.0.1."""
+    reserved: List[int] = []
+    sockets: List[socket.socket] = []
+    try:
+        with _PORT_LOCK:
+            for _ in range(count):
+                for _ in range(200):
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    s.bind(("127.0.0.1", 0))
+                    port = s.getsockname()[1]
+                    if port not in _RESERVED_PORTS:
+                        _RESERVED_PORTS.add(port)
+                        reserved.append(port)
+                        sockets.append(s)
+                        break
+                    s.close()
+    finally:
+        for s in sockets:
+            try:
+                s.close()
+            except Exception:
+                pass
+    if len(reserved) < count:
+        _release_local_ports(reserved)
+        raise RuntimeError("Не удалось выделить свободные локальные порты")
+    return reserved
+
+
+def _release_local_ports(ports: List[int]) -> None:
+    with _PORT_LOCK:
+        for p in ports:
+            _RESERVED_PORTS.discard(p)
 
 
 # ============================================================
@@ -1116,16 +1154,18 @@ def ru_priority_score(link: str) -> int:
     return score
 
 
-def build_xray_config(params: ConfigParams, local_port: int) -> str:
+def build_xray_config(
+    params: ConfigParams,
+    socks_port: int,
+    http_port: int,
+    dns_port: int,
+) -> str:
     cfg = _load_core_config() or {}
     core = cfg["core"]
     dns_sets = core["dns"]
     mux_sets = core["mux"]
     frag_sets = core["fragment"]
     routing_sets = core["routing_rules"]
-    inbound_ports = core["inbound_ports"]
-    SOCKS_PORT = inbound_ports["socks"]
-    HTTP_PORT = inbound_ports["http"]
     LOGLEVEL = core["log_level"]
     SNIFFING = core["sniffing_enabled"]
     DOMAINSTRATEGY = core["domain_strategy"]
@@ -1133,7 +1173,6 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
     DOMESTICDNS = dns_sets["domestic_server"]
     ENABLELOCALDNS = dns_sets["enabled"]
     ENABLEFAKEDNS = dns_sets["fake_dns_enabled"]
-    LOCALDNSPORT = dns_sets["local_port"]
     MUX_ENABLE = mux_sets["enabled"]
     CONCURRENCY = mux_sets["concurrency"]
     FRAGMENT = frag_sets["enabled"]
@@ -1142,14 +1181,14 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
     INTERVAL = frag_sets["interval"]
     ALLOWINCREASE = core["allow_insecure_tls"]
 
-    LOCAL_HOST = f"127.0.0.{local_port}"
+    LOCAL_HOST = "127.0.0.1"
     TLS = "tls"
     REALITY = "reality"
 
     inbounds = [
         {
             "tag": "socks",
-            "port": SOCKS_PORT,
+            "port": socks_port,
             "protocol": "socks",
             "listen": LOCAL_HOST,
             "sniffing": {
@@ -1161,7 +1200,7 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
         },
         {
             "tag": "http",
-            "port": HTTP_PORT,
+            "port": http_port,
             "protocol": "http",
             "listen": LOCAL_HOST,
             "settings": {"userLevel": 8},
@@ -1172,7 +1211,7 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
             {
                 "tag": "dns-in",
                 "listen": LOCAL_HOST,
-                "port": LOCALDNSPORT,
+                "port": dns_port,
                 "protocol": "dokodemo-door",
                 "settings": {
                     "address": "8.8.8.8",
@@ -1603,12 +1642,7 @@ def _read_stderr_tail(err_log_path: Optional[Path], max_chars: int = 300) -> str
         return ""
 
 
-def build_hy2_yaml(params: ConfigParams, local_port: int) -> dict:
-    cfg = _load_core_config() or {}
-    SOCKS_PORT = cfg["core"]["inbound_ports"]["socks"]
-    HTTP_PORT = cfg["core"]["inbound_ports"]["http"]
-    LOCAL_HOST = f"127.0.0.{local_port}"
-
+def build_hy2_yaml(params: ConfigParams, hy2_socks_port: int, hy2_http_port: int) -> dict:
     y = {
         "server": f"{params.address}:{params.port}",
         "auth": params.ss_password,
@@ -1643,16 +1677,11 @@ def build_hy2_yaml(params: ConfigParams, local_port: int) -> dict:
             },
             "fastOpen": True,
             "lazy": True,
-            "socks5": {"listen": f"{LOCAL_HOST}:{SOCKS_PORT + 2}"},
-            "http": {"listen": f"{LOCAL_HOST}:{HTTP_PORT + 2}"},
+            "socks5": {"listen": f"127.0.0.1:{hy2_socks_port}"},
+            "http": {"listen": f"127.0.0.1:{hy2_http_port}"},
         }
     )
     return y
-
-
-def _get_http_port() -> int:
-    cfg = _load_core_config() or {}
-    return cfg["core"]["inbound_ports"]["http"]
 
 
 def _tcp_precheck(host: str, port: int, timeout: float) -> bool:
@@ -1766,7 +1795,7 @@ def check_one_config(
         return "ok"
 
     params: Optional[ConfigParams] = None
-    local_port = (idx % 200) + 2
+    reserved_ports: List[int] = []
     xray_conf_path = XRAY_TMP_DIR / f"check_{idx}.json"
     hy2_yaml_path = HY2_TMP_DIR / f"check_{idx}.yaml"
     xray_err_path = XRAY_TMP_DIR / f"check_{idx}.err.log"
@@ -1790,31 +1819,38 @@ def check_one_config(
                 print(f"[{idx + 1}/{total}] ❌ TCP pre-check не прошёл")
                 return "dead"
 
+        reserved_ports = _reserve_local_ports(3)
+        socks_port, http_port, dns_port = reserved_ports
+
         hy2_proc: Optional[subprocess.Popen] = None
         if params.protocol in ("hy2", "hysteria2"):
-            hy2_yaml = build_hy2_yaml(params, local_port)
+            hy2_ports = _reserve_local_ports(2)
+            reserved_ports.extend(hy2_ports)
+            hy2_socks_port, hy2_http_port = hy2_ports
+            hy2_yaml = build_hy2_yaml(params, hy2_socks_port, hy2_http_port)
             with open(hy2_yaml_path, "w", encoding="utf-8") as f:
                 yaml.dump(hy2_yaml, f)
             hy2_proc = start_hy2(hy2_yaml_path, idx, hy2_err_path)
             socks_params = ConfigParams(
                 protocol="socks",
-                address=f"127.0.0.{local_port}",
-                port=0,
+                address="127.0.0.1",
+                port=hy2_socks_port,
                 socks_user="",
                 ss_password="",
             )
-            socks_port = hy2_yaml["socks5"]["listen"].split(":")[-1]
-            socks_params.port = int(socks_port)
-            xray_conf = build_xray_config(socks_params, local_port)
+            xray_conf = build_xray_config(
+                socks_params, socks_port, http_port, dns_port
+            )
         else:
-            xray_conf = build_xray_config(params, local_port)
+            xray_conf = build_xray_config(
+                params, socks_port, http_port, dns_port
+            )
 
         with open(xray_conf_path, "w", encoding="utf-8") as f:
             f.write(xray_conf)
         xray_proc = start_xray(xray_conf_path, idx, xray_err_path)
 
-        local_host = f"127.0.0.{local_port}"
-        http_port = _get_http_port()
+        local_host = "127.0.0.1"
         port_ready = _wait_for_port(
             local_host, http_port, XRAY_STARTUP_TIMEOUT, proc=xray_proc
         )
@@ -1827,7 +1863,7 @@ def check_one_config(
             print(
                 f"[{idx + 1}/{total}] ❌ Локальный порт {local_host}:{http_port} не поднялся{extra}"
             )
-            return "dead"
+            return "error"
 
         try:
             with socket.create_connection(
@@ -1898,6 +1934,7 @@ def check_one_config(
             process_manager.stop_process(f"xray_{idx}")
         except Exception:
             pass
+        _release_local_ports(reserved_ports)
 
 
 def check_configs(links: List[str]) -> List[str]:
@@ -1942,6 +1979,7 @@ def check_configs(links: List[str]) -> List[str]:
     working = []
     stop_event = threading.Event()
     now_ts = int(time.time())
+    stats = {"ok": 0, "dead": 0, "error": 0}
 
     try:
         with ThreadPoolExecutor(max_workers=TH_MAX_WORKER) as executor:
@@ -1964,6 +2002,7 @@ def check_configs(links: List[str]) -> List[str]:
                     print(f"[!] Ошибка future: {e}")
                     status = "error"
 
+                stats[status] = stats.get(status, 0) + 1
                 cfg_hash = get_config_hash(link)
 
                 if status == "ok":
@@ -1998,7 +2037,7 @@ def check_configs(links: List[str]) -> List[str]:
         if item.get("fails", 0) >= DEAD_CACHE_MAX_FAILS
     )
     print(
-        f"\n🎉 Проверка завершена! Рабочих конфигов: {len(working)} | Записей в черном списке: {blocked_total}"
+        f"\n🎉 Проверка завершена! Рабочих: {stats['ok']} | Dead: {stats['dead']} | Ошибок запуска/парсинга: {stats['error']} | В черном списке: {blocked_total}"
     )
     return working
 
