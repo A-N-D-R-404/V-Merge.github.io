@@ -7,7 +7,8 @@ V-Merge: объединённый скрипт сбора, проверки и �
 1. Читает источники из scripts/sources.txt (динамически).
 2. Скачивает, фильтрует под реалии РФ и дедуплицирует конфиги.
 3. Отсеивает ранее известные нерабочие конфиги (dead_cache.json).
-4. Проверяет работоспособность, задержку и выходной IP через Xray/Hysteria.
+4. Проверяет работоспособность, задержку и выходной IP через Xray/Hysteria
+   с выделением уникальных локальных портов на каждый поток (без коллизий).
 5. Определяет страну для рабочих конфигов (ip-api.com).
 6. Переименовывает с флагами и сохраняет в output/merged.txt.
 7. Обновляет output/happ_link.txt через API Happ.
@@ -215,6 +216,13 @@ def _is_private_or_reserved_ip(host: str) -> bool:
         )
     except ValueError:
         return False
+
+
+def _get_free_port() -> int:
+    """Гарантированно получает свободный локальный TCP-порт от ОС."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 # ============================================================
@@ -573,10 +581,10 @@ try:
         TEST_URL = _cfg["core"]["test_url"]
 except Exception as e:
     print(
-        f"[!] Не удалось загрузить {CONF_PATH}: {e}. Проверка будет отключена."
+        f"[!] Не удалось загрузить {CONF_PATH}: {e}. Использую fallback https://api.ipify.org?format=json",
+        file=sys.stderr,
     )
-    TEST_URL = None
-    CHECK_ENABLED = False
+    TEST_URL = "https://api.ipify.org?format=json"
 
 
 def _get_real_ip() -> Optional[str]:
@@ -621,7 +629,7 @@ class ProcessManager:
         try:
             if psutil.pid_exists(pid_to_stop):
                 os.kill(pid_to_stop, signal.SIGTERM)
-                time.sleep(0.5)
+                time.sleep(0.3)
                 if psutil.pid_exists(pid_to_stop):
                     os.kill(pid_to_stop, signal.SIGKILL)
         except (ProcessLookupError, psutil.NoSuchProcess):
@@ -1083,7 +1091,13 @@ def ru_priority_score(link: str) -> int:
     return score
 
 
-def build_xray_config(params: ConfigParams, local_port: int) -> str:
+def build_xray_config(
+    params: ConfigParams,
+    socks_port: int,
+    http_port: int,
+    dns_port: int,
+    local_host: str = "127.0.0.1",
+) -> str:
     with open(CONF_PATH, "r") as f:
         cfg = json.load(f)
     core = cfg["core"]
@@ -1091,9 +1105,6 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
     mux_sets = core["mux"]
     frag_sets = core["fragment"]
     routing_sets = core["routing_rules"]
-    inbound_ports = core["inbound_ports"]
-    SOCKS_PORT = inbound_ports["socks"]
-    HTTP_PORT = inbound_ports["http"]
     LOGLEVEL = core["log_level"]
     SNIFFING = core["sniffing_enabled"]
     DOMAINSTRATEGY = core["domain_strategy"]
@@ -1101,7 +1112,6 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
     DOMESTICDNS = dns_sets["domestic_server"]
     ENABLELOCALDNS = dns_sets["enabled"]
     ENABLEFAKEDNS = dns_sets["fake_dns_enabled"]
-    LOCALDNSPORT = dns_sets["local_port"]
     MUX_ENABLE = mux_sets["enabled"]
     CONCURRENCY = mux_sets["concurrency"]
     FRAGMENT = frag_sets["enabled"]
@@ -1110,16 +1120,15 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
     INTERVAL = frag_sets["interval"]
     ALLOWINCREASE = core["allow_insecure_tls"]
 
-    LOCAL_HOST = f"127.0.0.{local_port}"
     TLS = "tls"
     REALITY = "reality"
 
     inbounds = [
         {
             "tag": "socks",
-            "port": SOCKS_PORT,
+            "port": socks_port,
             "protocol": "socks",
-            "listen": LOCAL_HOST,
+            "listen": local_host,
             "sniffing": {
                 "enabled": SNIFFING,
                 "destOverride": ["http", "tls"],
@@ -1129,9 +1138,9 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
         },
         {
             "tag": "http",
-            "port": HTTP_PORT,
+            "port": http_port,
             "protocol": "http",
-            "listen": LOCAL_HOST,
+            "listen": local_host,
             "settings": {"userLevel": 8},
         },
     ]
@@ -1139,8 +1148,8 @@ def build_xray_config(params: ConfigParams, local_port: int) -> str:
         inbounds.append(
             {
                 "tag": "dns-in",
-                "listen": LOCAL_HOST,
-                "port": LOCALDNSPORT,
+                "listen": local_host,
+                "port": dns_port,
                 "protocol": "dokodemo-door",
                 "settings": {
                     "address": "8.8.8.8",
@@ -1571,13 +1580,12 @@ def _read_stderr_tail(err_log_path: Optional[Path], max_chars: int = 300) -> str
         return ""
 
 
-def build_hy2_yaml(params: ConfigParams, local_port: int) -> dict:
-    with open(CONF_PATH, "r") as f:
-        cfg = json.load(f)
-    SOCKS_PORT = cfg["core"]["inbound_ports"]["socks"]
-    HTTP_PORT = cfg["core"]["inbound_ports"]["http"]
-    LOCAL_HOST = f"127.0.0.{local_port}"
-
+def build_hy2_yaml(
+    params: ConfigParams,
+    socks_port: int,
+    http_port: int,
+    local_host: str = "127.0.0.1",
+) -> dict:
     y = {
         "server": f"{params.address}:{params.port}",
         "auth": params.ss_password,
@@ -1612,17 +1620,11 @@ def build_hy2_yaml(params: ConfigParams, local_port: int) -> dict:
             },
             "fastOpen": True,
             "lazy": True,
-            "socks5": {"listen": f"{LOCAL_HOST}:{SOCKS_PORT + 2}"},
-            "http": {"listen": f"{LOCAL_HOST}:{HTTP_PORT + 2}"},
+            "socks5": {"listen": f"{local_host}:{socks_port}"},
+            "http": {"listen": f"{local_host}:{http_port}"},
         }
     )
     return y
-
-
-def _get_http_port() -> int:
-    with open(CONF_PATH, "r") as f:
-        cfg = json.load(f)
-    return cfg["core"]["inbound_ports"]["http"]
 
 
 def _wait_for_port(
@@ -1636,7 +1638,7 @@ def _wait_for_port(
             with socket.create_connection((host, port), timeout=0.5):
                 return True
         except OSError:
-            time.sleep(0.2)
+            time.sleep(0.15)
     return False
 
 
@@ -1647,10 +1649,14 @@ def _verify_proxy_response(
     elapsed_ms: float = 0.0,
 ) -> bool:
     """
-    Проверяет статус, задержку, отсутствие страниц блокировки/заглушек,
-    выходной IP и (при RU_DOUBLE_CHECK) повторный проход через прокси.
+    Строгая проверка прокси:
+    - статус строго 200
+    - задержка в пределах MAX_LATENCY_MS
+    - отсутствие страниц блокировки/заглушек
+    - ОБЯЗАТЕЛЬНО валидный внешний IP, отличный от IP раннера
+    - при RU_DOUBLE_CHECK — контрольный запрос generate_204
     """
-    if resp.status_code not in (200, 204):
+    if resp.status_code != 200:
         return False
 
     if MAX_LATENCY_MS > 0 and elapsed_ms > MAX_LATENCY_MS:
@@ -1658,27 +1664,26 @@ def _verify_proxy_response(
 
     body = (resp.text or "").strip()
     lower_body = body.lower()
-    if any(marker in lower_body for marker in BLOCK_PAGE_MARKERS):
+    if not body or any(marker in lower_body for marker in BLOCK_PAGE_MARKERS):
         return False
 
-    if resp.status_code == 200 and not body:
-        return False
-
-    if body:
+    proxy_ip = ""
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and "ip" in data:
+            proxy_ip = str(data.get("ip", "")).strip()
+    except ValueError:
+        candidate = body.splitlines()[0].strip()
         try:
-            data = resp.json()
-            if isinstance(data, dict) and "ip" in data:
-                proxy_ip = str(data.get("ip", "")).strip()
-                if not proxy_ip or _is_private_or_reserved_ip(proxy_ip):
-                    return False
-                if real_ip and proxy_ip == real_ip:
-                    return False
-                if not real_ip:
-                    return False
+            ipaddress.ip_address(candidate)
+            proxy_ip = candidate
         except ValueError:
-            # Не-JSON ответ: убедимся, что это не случайный HTML-редирект/заглушка
-            if "<html" in lower_body and "cloudflare" not in lower_body:
-                return False
+            return False
+
+    if not proxy_ip or _is_private_or_reserved_ip(proxy_ip):
+        return False
+    if not real_ip or proxy_ip == real_ip:
+        return False
 
     if RU_DOUBLE_CHECK and proxy_url:
         try:
@@ -1701,18 +1706,24 @@ def check_one_config(
 ) -> str:
     """
     Возвращает:
-    - "ok": рабочий конфиг
+    - "ok": рабочий конфиг (подтверждённый выход с IP != real_ip)
     - "dead": нода недоступна / провалила сетевую проверку
     - "error": ошибка парсинга или запуска локального процесса
     """
     print(f"[{idx + 1}/{total}] 🔍 Проверяется узел: {link[:50]}...")
 
-    if not CHECK_ENABLED or not TEST_URL:
-        print(f"[{idx + 1}/{total}] ⚠️ Проверка отключена или нет TEST_URL")
-        return "ok"
+    if not CHECK_ENABLED:
+        print(f"[{idx + 1}/{total}] ⚠️ Проверка отключена")
+        return "error"
 
     params: Optional[ConfigParams] = None
-    local_port = (idx % 200) + 2
+    local_host = "127.0.0.1"
+    xray_socks_port = _get_free_port()
+    xray_http_port = _get_free_port()
+    xray_dns_port = _get_free_port()
+    hy2_socks_port = _get_free_port()
+    hy2_http_port = _get_free_port()
+
     xray_conf_path = XRAY_TMP_DIR / f"check_{idx}.json"
     hy2_yaml_path = HY2_TMP_DIR / f"check_{idx}.yaml"
     xray_err_path = XRAY_TMP_DIR / f"check_{idx}.err.log"
@@ -1732,31 +1743,50 @@ def check_one_config(
 
         hy2_proc: Optional[subprocess.Popen] = None
         if params.protocol in ("hy2", "hysteria2"):
-            hy2_yaml = build_hy2_yaml(params, local_port)
+            hy2_yaml = build_hy2_yaml(
+                params, hy2_socks_port, hy2_http_port, local_host=local_host
+            )
             with open(hy2_yaml_path, "w") as f:
                 yaml.dump(hy2_yaml, f)
             hy2_proc = start_hy2(hy2_yaml_path, idx, hy2_err_path)
+            if not _wait_for_port(
+                local_host, hy2_socks_port, XRAY_STARTUP_TIMEOUT, proc=hy2_proc
+            ):
+                err_tail = _read_stderr_tail(hy2_err_path)
+                extra = f" ({err_tail})" if err_tail else ""
+                print(
+                    f"[{idx + 1}/{total}] ❌ Hysteria порт не поднялся{extra}"
+                )
+                return "dead"
             socks_params = ConfigParams(
                 protocol="socks",
-                address=f"127.0.0.{local_port}",
-                port=0,
+                address=local_host,
+                port=hy2_socks_port,
                 socks_user="",
                 ss_password="",
             )
-            socks_port = hy2_yaml["socks5"]["listen"].split(":")[-1]
-            socks_params.port = int(socks_port)
-            xray_conf = build_xray_config(socks_params, local_port)
+            xray_conf = build_xray_config(
+                socks_params,
+                socks_port=xray_socks_port,
+                http_port=xray_http_port,
+                dns_port=xray_dns_port,
+                local_host=local_host,
+            )
         else:
-            xray_conf = build_xray_config(params, local_port)
+            xray_conf = build_xray_config(
+                params,
+                socks_port=xray_socks_port,
+                http_port=xray_http_port,
+                dns_port=xray_dns_port,
+                local_host=local_host,
+            )
 
         with open(xray_conf_path, "w") as f:
             f.write(xray_conf)
         xray_proc = start_xray(xray_conf_path, idx, xray_err_path)
 
-        local_host = f"127.0.0.{local_port}"
-        http_port = _get_http_port()
         port_ready = _wait_for_port(
-            local_host, http_port, XRAY_STARTUP_TIMEOUT, proc=xray_proc
+            local_host, xray_http_port, XRAY_STARTUP_TIMEOUT, proc=xray_proc
         )
 
         if not port_ready or xray_proc.poll() is not None:
@@ -1765,28 +1795,29 @@ def check_one_config(
             )
             extra = f" ({err_tail})" if err_tail else ""
             print(
-                f"[{idx + 1}/{total}] ❌ Локальный порт {local_host}:{http_port} не поднялся{extra}"
+                f"[{idx + 1}/{total}] ❌ Локальный порт {local_host}:{xray_http_port} не поднялся{extra}"
             )
             return "dead"
 
         try:
             with socket.create_connection(
-                (local_host, http_port), timeout=PROXY_TCP_TIMEOUT
+                (local_host, xray_http_port), timeout=PROXY_TCP_TIMEOUT
             ):
                 pass
         except OSError:
             print(f"[{idx + 1}/{total}] ❌ Таймаут TCP к локальному прокси")
             return "dead"
 
-        proxy_url = f"http://{local_host}:{http_port}"
+        proxy_url = f"http://{local_host}:{xray_http_port}"
         proxies = {
             "http": proxy_url,
             "https": proxy_url,
         }
         try:
+            check_url = TEST_URL or "https://api.ipify.org?format=json"
             t0 = time.monotonic()
             r = requests.get(
-                TEST_URL,
+                check_url,
                 proxies=proxies,
                 timeout=CHECK_TIMEOUT,
                 headers={"Connection": "close"},
@@ -1878,8 +1909,9 @@ def check_configs(links: List[str]) -> List[str]:
         print(f"[i] Внешний IP раннера для сверки прокси: {real_ip}")
     else:
         print(
-            "[!] Не удалось определить внешний IP раннера (строгая проверка IP будет отклонять неподтверждённый выход)"
+            "[!] Не удалось определить внешний IP раннера — строгая проверка не сможет подтвердить подмену IP!"
         )
+        return []
 
     print(
         f"\n🚀 Запуск проверки {total} конфигураций (цель: {MAX_WORKING_LIMIT} рабочих) в {TH_MAX_WORKER} потоков...\n"
