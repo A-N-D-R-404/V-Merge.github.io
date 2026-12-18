@@ -69,7 +69,7 @@ RENAME_ENABLED = True
 FORCE_REBUILD = False
 
 CHECK_ENABLED = True
-TH_MAX_WORKER = 100 #Проверяет за раз
+TH_MAX_WORKER = 90 #Проверяет за раз
 MAX_WORKING_LIMIT = 1000 #Кол
 CHECK_TIMEOUT = 12  # секунд на HTTP-запрос через прокси
 PROXY_TCP_TIMEOUT = 2.5
