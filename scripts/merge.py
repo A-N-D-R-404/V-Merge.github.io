@@ -68,7 +68,7 @@ RENAME_ENABLED = True
 FORCE_REBUILD = False
 
 CHECK_ENABLED = True
-TH_MAX_WORKER = 16
+TH_MAX_WORKER = 8
 SOURCE_FETCH_WORKERS = 12
 MAX_WORKING_LIMIT = 500
 CHECK_TIMEOUT = 8  # секунд на HTTP-запрос через прокси
@@ -78,7 +78,7 @@ PRECHECK_TCP_TIMEOUT = 1.5
 XRAY_STARTUP_TIMEOUT = 6.0
 MAX_LATENCY_MS = 4500  # отсев слишком медленных узлов для РФ
 RU_FILTER_WEAK_CIPHERS = True  # отсев открытого VMess без TLS и слабых SS-шифров
-RU_DOUBLE_CHECK = True  # контрольный повторный запрос для отсева нестабильных нод
+RU_DOUBLE_CHECK = False  # отключено для ускорения; обязательная проверка proxy_ip остаётся
 DEAD_CACHE_MAX_FAILS = 3
 DEAD_CACHE_TTL_DAYS = 30
 CHECK_LOC = True
@@ -1777,37 +1777,38 @@ def _verify_proxy_response(
     real_ip: Optional[str] = None,
     proxy_url: Optional[str] = None,
     elapsed_ms: float = 0.0,
-) -> bool:
+) -> Tuple[bool, Optional[str]]:
     """
     Проверяет статус, задержку, отсутствие страниц блокировки/заглушек,
     реальный выходной IP через прокси и (при RU_DOUBLE_CHECK) повторный проход.
+    Возвращает (ok, proxy_ip).
     """
     if resp.status_code not in (200, 204):
-        return False
+        return False, None
 
     if MAX_LATENCY_MS > 0 and elapsed_ms > MAX_LATENCY_MS:
-        return False
+        return False, None
 
     body = (resp.text or "").strip()
     lower_body = body.lower()
     if any(marker in lower_body for marker in BLOCK_PAGE_MARKERS):
-        return False
+        return False, None
 
     if resp.status_code == 200 and not body:
-        return False
+        return False, None
 
     if "<html" in lower_body and "cloudflare" not in lower_body:
-        return False
+        return False, None
 
     if not proxy_url:
-        return False
+        return False, None
 
     proxies = {"http": proxy_url, "https": proxy_url}
     sess = _get_http_session()
 
     proxy_ip = _fetch_proxy_exit_ip(sess, proxies, real_ip)
     if not proxy_ip:
-        return False
+        return False, None
 
     if RU_DOUBLE_CHECK:
         try:
@@ -1818,11 +1819,11 @@ def _verify_proxy_response(
                 headers={"Connection": "close"},
             )
             if r2.status_code != 204:
-                return False
+                return False, proxy_ip
         except Exception:
-            return False
+            return False, proxy_ip
 
-    return True
+    return True, proxy_ip
 
 
 def check_one_config(
@@ -1832,7 +1833,8 @@ def check_one_config(
     Возвращает:
     - "ok": рабочий конфиг
     - "dead": нода недоступна / провалила сетевую проверку
-    - "error": ошибка парсинга или запуска локального процесса
+    - "port_fail": локальный порт Xray/Hysteria не поднялся (кэшируется как неудача)
+    - "error": ошибка парсинга или неожиданное исключение
     """
     print(f"[{idx + 1}/{total}] 🔍 Проверяется узел: {link[:50]}...")
 
@@ -1907,9 +1909,9 @@ def check_one_config(
             )
             extra = f" ({err_tail})" if err_tail else ""
             print(
-                f"[{idx + 1}/{total}] ❌ Локальный порт {local_host}:{http_port} не поднялся{extra}"
+                f"[{idx + 1}/{total}] ❌ [{params.protocol}] Локальный порт {local_host}:{http_port} не поднялся{extra}"
             )
-            return "error"
+            return "port_fail"
 
         try:
             with socket.create_connection(
@@ -1926,6 +1928,8 @@ def check_one_config(
             "https": proxy_url,
         }
         sess = _get_http_session()
+        status_code = 0
+        proxy_ip: Optional[str] = None
         try:
             t0 = time.monotonic()
             r = sess.get(
@@ -1935,7 +1939,8 @@ def check_one_config(
                 headers={"Connection": "close"},
             )
             elapsed_ms = (time.monotonic() - t0) * 1000.0
-            ok = _verify_proxy_response(
+            status_code = r.status_code
+            ok, proxy_ip = _verify_proxy_response(
                 r,
                 real_ip=real_ip,
                 proxy_url=proxy_url,
@@ -1947,7 +1952,8 @@ def check_one_config(
 
         if ok:
             print(
-                f"[{idx + 1}/{total}] ✅ Рабочий узел ({elapsed_ms:.0f} ms)"
+                f"[{idx + 1}/{total}] ✅ [{params.protocol}] Рабочий узел "
+                f"({elapsed_ms:.0f} ms, HTTP {status_code}, IP: {proxy_ip})"
             )
             return "ok"
         else:
@@ -1955,8 +1961,9 @@ def check_one_config(
                 hy2_err_path
             )
             extra = f" | log: {err_tail}" if err_tail else ""
+            ip_info = f" | IP: {proxy_ip}" if proxy_ip else ""
             print(
-                f"[{idx + 1}/{total}] ❌ Недоступен / Ошибка проверки{extra}"
+                f"[{idx + 1}/{total}] ❌ [{params.protocol}] Недоступен / Ошибка проверки{ip_info}{extra}"
             )
             return "dead"
 
@@ -2025,7 +2032,7 @@ def check_configs(links: List[str]) -> List[str]:
     working = []
     stop_event = threading.Event()
     now_ts = int(time.time())
-    stats = {"ok": 0, "dead": 0, "error": 0}
+    stats = {"ok": 0, "dead": 0, "port_fail": 0, "error": 0}
 
     try:
         with ThreadPoolExecutor(max_workers=TH_MAX_WORKER) as executor:
@@ -2066,7 +2073,7 @@ def check_configs(links: List[str]) -> List[str]:
                         for f in futures:
                             f.cancel()
                         break
-                elif status == "dead":
+                elif status in ("dead", "port_fail"):
                     prev_fails = dead_cache.get(cfg_hash, {}).get("fails", 0)
                     dead_cache[cfg_hash] = {
                         "fails": prev_fails + 1,
@@ -2083,7 +2090,9 @@ def check_configs(links: List[str]) -> List[str]:
         if item.get("fails", 0) >= DEAD_CACHE_MAX_FAILS
     )
     print(
-        f"\n🎉 Проверка завершена! Рабочих: {stats['ok']} | Dead: {stats['dead']} | Ошибок запуска/парсинга: {stats['error']} | В черном списке: {blocked_total}"
+        f"\n🎉 Проверка завершена! Рабочих: {stats['ok']} | Dead: {stats['dead']} | "
+        f"Ошибок порта (в кэш): {stats['port_fail']} | Ошибок парсинга: {stats['error']} | "
+        f"В черном списке: {blocked_total}"
     )
     return working
 
