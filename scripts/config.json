@@ -1,6 +1,6 @@
 {
   "core": {
-    "test_url": "https://www.gstatic.com/generate_204",
+    "test_url": "https://api.ipify.org?format=json",
     "log_level": "warning",
     "domain_strategy": "IPIFNonMatch",
     "allow_insecure_tls": false,
@@ -11,7 +11,7 @@
     },
     "dns": {
       "enabled": true,
-      "fake_dns_enabled": true,
+      "fake_dns_enabled": false,
       "local_port": 10853,
       "remote_server": "https://8.8.8.8/dns-query",
       "domestic_server": "1.1.1.2"
@@ -22,7 +22,7 @@
       "block": ""
     },
     "fragment": {
-      "enabled": true,
+      "enabled": false,
       "packets": "tlshello",
       "length": "10-30",
       "interval": "1-5"
