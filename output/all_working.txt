@@ -1,16 +1,5 @@
 #profile-title: V-Merge 🚀
-#announce: Обновлено: 27.12.2026 10:34 | Конфигов: 14 | Автообновление
-ss://MjAyMi1ibGFrZTMtY2hhY2hhMjAtcG9seTEzMDU6OHlPM0FOV2VmdXVHczFsUktYRUNRQTFGRWh4bFdGVjJwcFFNY0JhWm81WT0@3.79.185.165:443#🇩🇪 Германия
-ss://MjAyMi1ibGFrZTMtY2hhY2hhMjAtcG9seTEzMDU6YTAzMkxnTnlhWmMzRGxKRFpEVkkzYThFOTFrUzhNODE1Q1lGdjFaK2xKTT0@3.252.124.215:443#🇮🇪 Ирландия
-vless://54a84681-99f5-4cff-b42a-832746b0877d@104.17.134.117:2087?type=ws&security=tls&fp=edge&sni=xx.jimobenpao.com&host=xx.jimobenpao.com#🇺🇸 США 1
-vless://54a84681-99f5-4cff-b42a-832746b0877d@104.17.134.117:8443?type=ws&security=tls&fp=edge&sni=xx.jimobenpao.com&host=xx.jimobenpao.com#🇺🇸 США 2
-vless://54a84681-99f5-4cff-b42a-832746b0877d@104.17.134.117:2096?alpn=http%2F1.1&host=xx.jimobenpao.com&path=%2F&security=tls&sni=xx.jimobenpao.com&type=ws#🇺🇸 США 3
-vless://54a84681-99f5-4cff-b42a-832746b0877d@104.17.134.117:443?type=ws&security=tls&fp=edge&sni=xx.jimobenpao.com&host=xx.jimobenpao.com#🇺🇸 США 4
-vless://54a84681-99f5-4cff-b42a-832746b0877d@104.17.134.117:2087?alpn=http%2F1.1&host=xx.jimobenpao.com&path=%2F&security=tls&sni=xx.jimobenpao.com&type=ws#🇺🇸 США 5
-vless://4be71a5d-e218-4eff-9c03-314744957519@66.90.116.6:443?type=raw&security=reality&flow=xtls-rprx-vision&fp=firefox&pbk=uFDV2gwiXJLwiBiYdbZ6JDZJNbw7alxas-lk9ZUCwmA&sid=0a5e85f2b078666b&sni=sg01.importmsk.org#🇸🇬 Сингапур 1
-vless://4be71a5d-e218-4eff-9c03-314744957519@66.90.116.6:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=sg01.importmsk.org&fp=firefox&pbk=uFDV2gwiXJLwiBiYdbZ6JDZJNbw7alxas-lk9ZUCwmA&sid=0a5e85f2b078666b#🇸🇬 Сингапур 2
-vless://4be71a5d-e218-4eff-9c03-314744957519@66.90.116.6:443?flow=xtls-rprx-vision&security=reality&sni=sg01.importmsk.org&fp=firefox&pbk=uFDV2gwiXJLwiBiYdbZ6JDZJNbw7alxas-lk9ZUCwmA&sid=0a5e85f2b078666b#🇸🇬 Сингапур 3
-vless://4be71a5d-e218-4eff-9c03-314744957519@66.90.116.6:443?type=raw&security=reality&flow=xtls-rprx-vision&fp=firefox&pbk=uFDV2gwiXJLwiBiYdbZ6JDZJNbw7alxas-lk9ZUCwmA&sid=0a5e85f2b078666b&sni=sg01.importmsk.org&encryption=none#🇸🇬 Сингапур 4
-vless://4be71a5d-e218-4eff-9c03-314744957519@66.90.116.6:443?flow=xtls-rprx-vision&fp=firefox&pbk=uFDV2gwiXJLwiBiYdbZ6JDZJNbw7alxas-lk9ZUCwmA&security=reality&sid=0a5e85f2b078666b&sni=sg01.importmsk.org&type=tcp#🇸🇬 Сингапур 5
-vless://54a84681-99f5-4cff-b42a-832746b0877d@104.17.134.117:2053?type=ws&security=tls&fp=edge&sni=xx.jimobenpao.com&host=xx.jimobenpao.com#🇺🇸 США 6
-trojan://cR74pVvfJgwhjf0YtD11XroaoGCkryD4@78.40.209.171:443?security=tls&sni=fl.global-cdn.org&alpn=h2&fp=firefox&type=grpc&serviceName=ajv&grpc-service-name=ajv#🇫🇮 Финляндия
+#announce: Обновлено: 27.12.2026 14:45 | Конфигов: 3 | Автообновление
+vless://54a84681-99f5-4cff-b42a-832746b0877d@104.17.134.117:2096?alpn=http%2F1.1&host=xx.jimobenpao.com&path=%2F&security=tls&sni=xx.jimobenpao.com&type=ws#🇺🇸 США 1
+vless://54a84681-99f5-4cff-b42a-832746b0877d@104.17.134.117:2087?type=ws&security=tls&fp=edge&sni=xx.jimobenpao.com&host=xx.jimobenpao.com#🇺🇸 США 2
+vless://54a84681-99f5-4cff-b42a-832746b0877d@104.17.134.117:2053?type=ws&security=tls&fp=edge&sni=xx.jimobenpao.com&host=xx.jimobenpao.com#🇺🇸 США 3
